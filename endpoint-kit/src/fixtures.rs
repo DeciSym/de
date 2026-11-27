@@ -139,6 +139,15 @@ pub(crate) fn contracts(dir: &Path) -> anyhow::Result<FixtureSet> {
     })
 }
 
+/// No graphs: the store the Graph Store Protocol's write cases start from.
+pub(crate) fn store(dir: &Path) -> anyhow::Result<FixtureSet> {
+    std::fs::create_dir_all(dir)?;
+    Ok(FixtureSet {
+        dir: dir.to_path_buf(),
+        graphs: Vec::new(),
+    })
+}
+
 /// The slow graph alone, for the timeout contract's server.
 pub(crate) fn timeout(dir: &Path) -> anyhow::Result<FixtureSet> {
     Ok(FixtureSet {

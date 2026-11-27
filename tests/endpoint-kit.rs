@@ -4,9 +4,10 @@
 //! Runs the `endpoint-kit` cases against `de serve` three ways: by calling
 //! `de::serve::SparqlService` directly, against the `de` binary over a
 //! socket, and against `de::serve::axum`'s server, in this process, over a
-//! socket. The services built in this process also answer the Graph Store
-//! Protocol's reads, as a server built on `de` can; the binary's run checks
-//! that `de serve` keeps answering 501 on `/store`.
+//! socket. The services built in this process also take the Graph Store
+//! Protocol, through a writer that keeps each graph in an HDT file of its
+//! own, as a server built on `de` can; the binary's run checks that
+//! `de serve` keeps answering 501 on `/store`.
 //!
 //! The cases live in the `endpoint-kit` workspace crate so that servers built
 //! on `de` can run them too. This file loads the kit's fixture graphs into
@@ -20,16 +21,24 @@
 #![cfg(feature = "server")]
 
 use de::serve::{
-    HdtDirectory, RequestBody, ServerConfig, ServiceOptions, SparqlService, Yasgui,
+    DatasetSelection, DatasetSource, EvalOptions, GraphStoreWrite, HdtDirectory, HttpError,
+    RequestBody, ServerConfig, ServiceOptions, SparqlService, StoreGraph, Triples, Written, Yasgui,
     axum::AxumServer,
 };
 use endpoint_kit::{
     Capabilities, FixtureSet, HttpTarget, InProcess, KitResponse, PeakAlloc, Report, ServerProcess,
     ServiceSettings, SpawnedServer, Suite, Target,
 };
+use http::{HeaderValue, StatusCode, header::ALLOW};
+use oxrdf::{NamedNode, Triple};
+use spareval::QueryResults;
+use spargebra::SparqlParser;
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[global_allocator]
@@ -38,12 +47,12 @@ static ALLOCATOR: PeakAlloc = PeakAlloc::new();
 /// Every run turns CORS on, so that the CORS cases check `--cors`.
 fn suite(
     label: &str,
-    graph_store_read: bool,
+    graph_store: bool,
     expected_failures: &[(&'static str, &'static str)],
 ) -> Suite {
     let capabilities = Capabilities {
         cors: true,
-        graph_store_read,
+        graph_store,
         ..Capabilities::default()
     };
     expected_failures.iter().fold(
@@ -76,16 +85,144 @@ fn build_store(fixtures: &FixtureSet) -> anyhow::Result<PathBuf> {
 }
 
 /// `de serve`'s service, with its query page, over the fixtures, and with
-/// the Graph Store Protocol's reads on.
+/// the Graph Store Protocol written through an [`HdtWriter`].
 fn service(fixtures: &FixtureSet, settings: &ServiceSettings) -> anyhow::Result<SparqlService> {
     let mut options = ServiceOptions::default();
     options.cors = true;
     options.query_timeout = settings.query_timeout;
-    options.graph_store_read = true;
-    Ok(
-        SparqlService::new(HdtDirectory::new(build_store(fixtures)?)?)
-            .with_options(options)
-            .with_routes(Yasgui),
+    let location = build_store(fixtures)?;
+    let dir = Arc::new(HdtDirectory::new(&location)?);
+    Ok(SparqlService::new(Arc::clone(&dir))
+        .with_options(options)
+        .with_routes(Yasgui)
+        .with_graph_store(HdtWriter { dir, location }))
+}
+
+/// Graph Store Protocol writes into the directory a service serves, each
+/// graph an HDT file of its own, named after a hash of its IRI. `de serve`
+/// has no writer; this one lets the kit's write cases check the service's
+/// side of the protocol. Its default graph is the union of the others, so it
+/// can't be written.
+struct HdtWriter {
+    dir: Arc<HdtDirectory>,
+    location: PathBuf,
+}
+
+impl HdtWriter {
+    fn named(graph: &StoreGraph) -> Result<&NamedNode, HttpError> {
+        match graph {
+            StoreGraph::Named(graph) => Ok(graph),
+            StoreGraph::Default => Err(HttpError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "the default graph is the union of the named graphs: write to one of those",
+            )
+            .with_header(ALLOW, HeaderValue::from_static("GET, HEAD"))),
+        }
+    }
+
+    /// The file `graph` is in now, if it exists.
+    fn current_file(&self, graph: &NamedNode) -> Result<Option<PathBuf>, HttpError> {
+        self.dir.refresh()?;
+        self.dir
+            .store()
+            .graph_path(graph.as_str())
+            .map_err(|e| failed("looking up the graph", &e))
+    }
+
+    /// The file this writer keeps `graph` in.
+    fn file(&self, graph: &NamedNode) -> PathBuf {
+        let mut hasher = DefaultHasher::new();
+        graph.as_str().hash(&mut hasher);
+        self.location.join(format!("{:016x}.hdt", hasher.finish()))
+    }
+
+    /// The graph's triples now.
+    fn triples(&self, graph: &NamedNode) -> Result<Vec<Triple>, HttpError> {
+        let mut selection = DatasetSelection::default();
+        selection.named_graph_uris = vec![graph.as_str().to_owned()];
+        let dataset = self.dir.open(&selection)?;
+        let query = SparqlParser::new()
+            .parse_query(&format!(
+                "CONSTRUCT {{ ?s ?p ?o }} WHERE {{ GRAPH {graph} {{ ?s ?p ?o }} }}"
+            ))
+            .map_err(|e| failed("parsing the CONSTRUCT", &e))?;
+        match dataset.evaluate(&query, &EvalOptions::default()) {
+            Ok(QueryResults::Graph(triples)) => triples
+                .collect::<Result<_, _>>()
+                .map_err(|e| failed("reading the graph", &e)),
+            Ok(_) => Err(failed("reading the graph", &"CONSTRUCT gave no graph")),
+            Err(e) => Err(failed("reading the graph", &e)),
+        }
+    }
+
+    /// Makes `triples` the whole of `graph`, replacing the file it was in.
+    fn write(&self, graph: &NamedNode, triples: &[Triple]) -> Result<Written, HttpError> {
+        let old = self.current_file(graph)?;
+        let mut nt = tempfile::Builder::new()
+            .suffix(".nt")
+            .tempfile()
+            .map_err(|e| failed("staging the graph", &e))?;
+        for triple in triples {
+            writeln!(nt, "{triple} .").map_err(|e| failed("staging the graph", &e))?;
+        }
+        nt.flush().map_err(|e| failed("staging the graph", &e))?;
+        let mut hdt =
+            hdt::Hdt::read_nt(nt.path()).map_err(|e| failed("building the graph's HDT", &e))?;
+        de::hdt_meta::set_graph_iri_metadata_in_hdt(&mut hdt, graph.as_str())
+            .map_err(|e| failed("naming the graph's HDT", &e))?;
+        let file = self.file(graph);
+        de::create::write_hdt_to_path(&hdt, &file)
+            .map_err(|e| failed("writing the graph's HDT", &e))?;
+        match old {
+            Some(old) if old != file => {
+                std::fs::remove_file(&old)
+                    .map_err(|e| failed("removing the graph's old file", &e))?;
+                Ok(Written::Existed)
+            }
+            Some(_) => Ok(Written::Existed),
+            None => Ok(Written::Created),
+        }
+    }
+}
+
+impl GraphStoreWrite for HdtWriter {
+    fn replace(&self, graph: &StoreGraph, triples: &mut Triples<'_>) -> Result<Written, HttpError> {
+        let graph = Self::named(graph)?;
+        let triples = triples.collect::<Result<Vec<_>, _>>()?;
+        self.write(graph, &triples)
+    }
+
+    fn merge(&self, graph: &StoreGraph, triples: &mut Triples<'_>) -> Result<Written, HttpError> {
+        let graph = Self::named(graph)?;
+        let added = triples.collect::<Result<Vec<_>, _>>()?;
+        let mut all = if self.current_file(graph)?.is_some() {
+            self.triples(graph)?
+        } else {
+            Vec::new()
+        };
+        let mut seen: HashSet<Triple> = all.iter().cloned().collect();
+        all.extend(
+            added
+                .into_iter()
+                .filter(|triple| seen.insert(triple.clone())),
+        );
+        self.write(graph, &all)
+    }
+
+    fn delete(&self, graph: &StoreGraph) -> Result<bool, HttpError> {
+        let graph = Self::named(graph)?;
+        let Some(file) = self.current_file(graph)? else {
+            return Ok(false);
+        };
+        std::fs::remove_file(&file).map_err(|e| failed("removing the graph's file", &e))?;
+        Ok(true)
+    }
+}
+
+fn failed(what: &str, error: &dyn std::fmt::Display) -> HttpError {
+    HttpError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("{what}: {error}"),
     )
 }
 

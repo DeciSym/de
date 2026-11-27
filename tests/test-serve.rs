@@ -11,7 +11,8 @@
 #[cfg(feature = "server")]
 mod server_tests {
     use de::serve::{
-        HdtDirectory, HttpError, RequestBody, ResponseBody, ServiceOptions, SparqlService, Yasgui,
+        GraphStoreWrite, HdtDirectory, HttpError, RequestBody, ResponseBody, ServiceOptions,
+        SparqlService, StoreGraph, Triples, Written, Yasgui,
     };
     use de::sparql::AggregateHdt;
     use http::{Method, Request, StatusCode};
@@ -1040,6 +1041,254 @@ mod server_tests {
         let error = service.try_handle(&mut request).unwrap_err();
         assert_eq!(error.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(error.headers().get("allow").unwrap(), "GET, HEAD");
+        Ok(())
+    }
+
+    /// A call to a writer: the method, the graph, and the triples, in
+    /// N-Triples without the final ` .`.
+    type Call = (&'static str, StoreGraph, Vec<String>);
+
+    /// A writer that records what it's asked to do, and keeps only the
+    /// names of the graphs it has.
+    #[derive(Clone, Default)]
+    struct Recorder {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<Call>>>,
+        graphs: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<StoreGraph>>>,
+    }
+
+    impl Recorder {
+        fn record(
+            &self,
+            call: &'static str,
+            graph: &StoreGraph,
+            triples: &mut Triples<'_>,
+        ) -> Result<Written, HttpError> {
+            let triples = triples
+                .map(|triple| triple.map(|triple| triple.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.calls
+                .lock()
+                .unwrap()
+                .push((call, graph.clone(), triples));
+            Ok(if self.graphs.lock().unwrap().insert(graph.clone()) {
+                Written::Created
+            } else {
+                Written::Existed
+            })
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl GraphStoreWrite for Recorder {
+        fn replace(
+            &self,
+            graph: &StoreGraph,
+            triples: &mut Triples<'_>,
+        ) -> Result<Written, HttpError> {
+            self.record("replace", graph, triples)
+        }
+
+        fn merge(
+            &self,
+            graph: &StoreGraph,
+            triples: &mut Triples<'_>,
+        ) -> Result<Written, HttpError> {
+            self.record("merge", graph, triples)
+        }
+
+        fn delete(&self, graph: &StoreGraph) -> Result<bool, HttpError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("delete", graph.clone(), Vec::new()));
+            Ok(self.graphs.lock().unwrap().remove(graph))
+        }
+    }
+
+    /// The status and headers of `service`'s answer.
+    fn answer(
+        service: &SparqlService,
+        method: Method,
+        uri: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, http::HeaderMap) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(content_type) = content_type {
+            builder = builder.header("Content-Type", content_type);
+        }
+        let mut request = builder.body(RequestBody::from(body.to_string())).unwrap();
+        match service.try_handle(&mut request) {
+            Ok(response) => (response.status(), response.headers().clone()),
+            Err(error) => (error.status(), error.headers().clone()),
+        }
+    }
+
+    async fn writing_service(
+        writer: impl GraphStoreWrite,
+    ) -> anyhow::Result<(tempfile::TempDir, SparqlService)> {
+        let (tmp_dir, store) = setup_test_store().await?;
+        let service = SparqlService::new(HdtDirectory::with_store(store, tmp_dir.path()))
+            .with_graph_store(writer);
+        Ok((tmp_dir, service))
+    }
+
+    /// PUT, POST and DELETE reach the writer with the graph and its parsed
+    /// triples, and get the status for what the writer did.
+    #[tokio::test]
+    async fn test_store_writes_reach_the_writer() -> anyhow::Result<()> {
+        let recorder = Recorder::default();
+        let (_tmp_dir, service) = writing_service(recorder.clone()).await?;
+        let uri = "http://localhost/store?graph=http%3A%2F%2Fexample.org%2Fg";
+        let triple = "<http://example.org/s> <http://example.org/p> <http://example.org/o>";
+        let nt = Some("application/n-triples");
+        let put = |body: &str| answer(&service, Method::PUT, uri, nt, body).0;
+        assert_eq!(put(&format!("{triple} .")), StatusCode::CREATED);
+        assert_eq!(put(""), StatusCode::NO_CONTENT);
+        // Relative IRIs resolve against the graph's IRI.
+        let post = answer(
+            &service,
+            Method::POST,
+            uri,
+            Some("text/turtle"),
+            "<s> <p> <o> .",
+        );
+        assert_eq!(post.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            answer(&service, Method::DELETE, uri, None, "").0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            answer(&service, Method::DELETE, uri, None, "").0,
+            StatusCode::NOT_FOUND
+        );
+
+        let graph = StoreGraph::Named(oxrdf::NamedNode::new("http://example.org/g")?);
+        assert_eq!(
+            recorder.calls(),
+            vec![
+                ("replace", graph.clone(), vec![triple.to_string()]),
+                ("replace", graph.clone(), vec![]),
+                ("merge", graph.clone(), vec![triple.to_string()]),
+                ("delete", graph.clone(), vec![]),
+                ("delete", graph, vec![]),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A POST to /store creates a graph under /store/, and answers with its
+    /// IRI. ?default reaches the writer as the default graph.
+    #[tokio::test]
+    async fn test_store_post_creates_a_graph_and_default_is_passed_on() -> anyhow::Result<()> {
+        let recorder = Recorder::default();
+        let (_tmp_dir, service) = writing_service(recorder.clone()).await?;
+        let body = "<http://example.org/s> <http://example.org/p> <http://example.org/o> .";
+        let nt = Some("application/n-triples");
+        let (status, headers) = answer(&service, Method::POST, "http://localhost/store", nt, body);
+        assert_eq!(status, StatusCode::CREATED);
+        let location = headers.get("location").unwrap().to_str()?.to_string();
+        assert!(
+            location.starts_with("http://localhost/store/"),
+            "{location}"
+        );
+        let (status, _) = answer(
+            &service,
+            Method::PUT,
+            "http://localhost/store?default",
+            nt,
+            body,
+        );
+        assert_eq!(status, StatusCode::CREATED);
+
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "merge");
+        assert_eq!(
+            calls[0].1,
+            StoreGraph::Named(oxrdf::NamedNode::new(location)?)
+        );
+        assert_eq!(calls[1].0, "replace");
+        assert_eq!(calls[1].1, StoreGraph::Default);
+        Ok(())
+    }
+
+    /// Requests the service turns away never reach the writer: no
+    /// Content-Type, one that isn't RDF, the whole store, and methods the
+    /// protocol doesn't have.
+    #[tokio::test]
+    async fn test_store_turns_away_bad_writes() -> anyhow::Result<()> {
+        let recorder = Recorder::default();
+        let (_tmp_dir, service) = writing_service(recorder.clone()).await?;
+        let graph = "http://localhost/store?graph=http%3A%2F%2Fexample.org%2Fg";
+        let body = "<http://example.org/s> <http://example.org/p> <http://example.org/o> .";
+        let nt = Some("application/n-triples");
+        assert_eq!(
+            answer(&service, Method::PUT, graph, None, body).0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            answer(&service, Method::PUT, graph, Some("application/pdf"), body).0,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(
+            answer(&service, Method::PUT, "http://localhost/store", nt, body).0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            answer(&service, Method::DELETE, "http://localhost/store", None, "").0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        let (status, headers) = answer(&service, Method::PATCH, graph, nt, body);
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            headers.get("allow").unwrap(),
+            "GET, HEAD, PUT, POST, DELETE"
+        );
+        assert_eq!(recorder.calls(), Vec::<Call>::new());
+        Ok(())
+    }
+
+    /// A body that isn't valid RDF is a 400, even from a writer that skips
+    /// the error.
+    #[tokio::test]
+    async fn test_store_invalid_body_is_400_whatever_the_writer_does() -> anyhow::Result<()> {
+        struct Careless;
+        impl GraphStoreWrite for Careless {
+            fn replace(
+                &self,
+                _graph: &StoreGraph,
+                triples: &mut Triples<'_>,
+            ) -> Result<Written, HttpError> {
+                let _ = triples.flatten().count();
+                Ok(Written::Created)
+            }
+            fn merge(
+                &self,
+                graph: &StoreGraph,
+                triples: &mut Triples<'_>,
+            ) -> Result<Written, HttpError> {
+                self.replace(graph, triples)
+            }
+            fn delete(&self, _graph: &StoreGraph) -> Result<bool, HttpError> {
+                Ok(true)
+            }
+        }
+        let (_tmp_dir, service) = writing_service(Careless).await?;
+        let graph = "http://localhost/store?graph=http%3A%2F%2Fexample.org%2Fg";
+        for method in [Method::PUT, Method::POST] {
+            let (status, _) = answer(
+                &service,
+                method.clone(),
+                graph,
+                Some("text/turtle"),
+                "@prefix foo",
+            );
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method}");
+        }
         Ok(())
     }
 
