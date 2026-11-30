@@ -5,8 +5,9 @@
 //!
 //! Each case's id says where it comes from:
 //!
-//! * `w3c/…` — the query cases of the W3C SPARQL 1.1 Protocol tests
-//!   (`rdf-tests/sparql/sparql11/protocol/manifest.ttl`). They are written in
+//! * `w3c/…` — the W3C SPARQL 1.1 Protocol tests
+//!   (`rdf-tests/sparql/sparql11/protocol/manifest.ttl`): its query cases,
+//!   and, for a server with SPARQL Update, its update cases. They are written in
 //!   prose, against RDF documents on kasei.us that the server should fetch.
 //!   Here the documents are fixture graphs served under the same IRIs, and two
 //!   cases whose expected answer is a copy-paste slip upstream check what
@@ -106,6 +107,10 @@ fn with_graph_store_read(c: &Capabilities) -> Option<&'static str> {
 
 fn union_default_with_graph_store_read(c: &Capabilities) -> Option<&'static str> {
     with_graph_store_read(c).or_else(|| union_default(c))
+}
+
+fn with_update(c: &Capabilities) -> Option<&'static str> {
+    (!c.update).then_some("the server doesn't support SPARQL Update")
 }
 
 fn with_graph_store(c: &Capabilities) -> Option<&'static str> {
@@ -1162,6 +1167,319 @@ pub(crate) fn store_write_cases() -> Vec<Case> {
             }
         ),
     ]
+}
+
+const W3C_PREFIXES: &str =
+    "PREFIX dc: <http://purl.org/dc/terms/>\nPREFIX foaf: <http://xmlns.com/foaf/0.1/>\n";
+
+/// The W3C update tests' data: each of the three documents describes itself,
+/// in a graph of its own.
+fn documents_insert_data() -> String {
+    let graphs: Vec<String> = [DATA1, DATA2, DATA3]
+        .iter()
+        .map(|document| format!("GRAPH <{document}> {{ <{document}> a foaf:Document }}"))
+        .collect();
+    format!("INSERT DATA {{\n{}\n}}", graphs.join("\n"))
+}
+
+/// SPARQL Update, against the store the Graph Store cases leave, which the
+/// W3C cases clear first.
+// A table of cases; splitting it would only scatter it.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn update_cases() -> Vec<Case> {
+    vec![
+        // W3C SPARQL 1.1 Protocol, update operation. Each dataset case runs
+        // its update with the dataset in the protocol's parameters, then the
+        // query that checks what it wrote.
+        case!(
+            "w3c/update_dataset_default_graph",
+            "update with protocol-specified default graph",
+            with_update,
+            |ctx| {
+                let test = "http://example.org/protocol-update-dataset-test/";
+                let update = format!(
+                    "{W3C_PREFIXES}CLEAR ALL ;
+INSERT DATA {{ GRAPH <{DATA1}> {{ <{DATA1}> a foaf:Document }} }} ;
+INSERT {{ GRAPH <{test}> {{ ?s a dc:BibliographicResource }} }}
+WHERE {{ ?s a foaf:Document }}"
+                );
+                update_then_ask(
+                    ctx,
+                    &[("using-graph-uri", DATA1)],
+                    &update,
+                    &format!(
+                        "ASK {{ GRAPH <{test}> {{ <{DATA1}> a <http://purl.org/dc/terms/BibliographicResource> }} }}"
+                    ),
+                )
+            }
+        ),
+        case!(
+            "w3c/update_dataset_default_graphs",
+            "update with protocol-specified default graphs",
+            with_update,
+            |ctx| {
+                let test = "http://example.org/protocol-update-dataset-graphs-test/";
+                let update = format!(
+                    "{W3C_PREFIXES}CLEAR ALL ;
+{} ;
+INSERT {{ GRAPH <{test}> {{ ?s a dc:BibliographicResource }} }}
+WHERE {{ ?s a foaf:Document }}",
+                    documents_insert_data()
+                );
+                update_then_ask(
+                    ctx,
+                    &[("using-graph-uri", DATA1), ("using-graph-uri", DATA2)],
+                    &update,
+                    &format!(
+                        "ASK {{
+    GRAPH <{test}> {{
+        <{DATA1}> a <http://purl.org/dc/terms/BibliographicResource> .
+        <{DATA2}> a <http://purl.org/dc/terms/BibliographicResource> .
+    }}
+    FILTER NOT EXISTS {{
+        GRAPH <{test}> {{ <{DATA3}> a <http://purl.org/dc/terms/BibliographicResource> . }}
+    }}
+}}"
+                    ),
+                )
+            }
+        ),
+        case!(
+            "w3c/update_dataset_named_graphs",
+            "update with protocol-specified named graphs",
+            with_update,
+            |ctx| {
+                let test = "http://example.org/protocol-update-dataset-named-graphs-test/";
+                let update = format!(
+                    "{W3C_PREFIXES}CLEAR ALL ;
+{} ;
+INSERT {{ GRAPH <{test}> {{ ?s a dc:BibliographicResource }} }}
+WHERE {{ GRAPH ?g {{ ?s a foaf:Document }} }}",
+                    documents_insert_data()
+                );
+                update_then_ask(
+                    ctx,
+                    &[
+                        ("using-named-graph-uri", DATA1),
+                        ("using-named-graph-uri", DATA2),
+                    ],
+                    &update,
+                    &format!(
+                        "ASK {{
+    GRAPH <{test}> {{
+        <{DATA1}> a <http://purl.org/dc/terms/BibliographicResource> .
+        <{DATA2}> a <http://purl.org/dc/terms/BibliographicResource> .
+    }}
+    FILTER NOT EXISTS {{
+        GRAPH <{test}> {{ <{DATA3}> a <http://purl.org/dc/terms/BibliographicResource> . }}
+    }}
+}}"
+                    ),
+                )
+            }
+        ),
+        case!(
+            "w3c/update_dataset_full",
+            "update with protocol-specified dataset (both named and default graphs)",
+            with_update,
+            |ctx| {
+                let test = "http://example.org/protocol-update-dataset-full-test/";
+                let update = format!(
+                    "{W3C_PREFIXES}CLEAR ALL ;
+{} ;
+INSERT {{ GRAPH <{test}> {{ ?s <http://example.org/in> ?in }} }}
+WHERE {{
+    {{ GRAPH ?g {{ ?s a foaf:Document }} BIND(?g AS ?in) }}
+    UNION
+    {{ ?s a foaf:Document . BIND(\"default\" AS ?in) }}
+}}",
+                    documents_insert_data()
+                );
+                update_then_ask(
+                    ctx,
+                    &[("using-graph-uri", DATA1), ("using-named-graph-uri", DATA2)],
+                    &update,
+                    &format!(
+                        "ASK {{
+    GRAPH <{test}> {{
+        <{DATA1}> <http://example.org/in> \"default\" .
+        <{DATA2}> <http://example.org/in> <{DATA2}> .
+    }}
+    FILTER NOT EXISTS {{ GRAPH <{test}> {{ <{DATA3}> ?p ?o }} }}
+}}"
+                    ),
+                )
+            }
+        ),
+        case!(
+            "w3c/update_post_form",
+            "update via URL-encoded POST",
+            with_update,
+            |ctx| {
+                send(ctx, post("/update", Some(FORM), "update=CLEAR%20ALL"))?.expect_success()
+            }
+        ),
+        case!(
+            "w3c/update_post_direct",
+            "update via POST directly",
+            with_update,
+            |ctx| {
+                send(ctx, post("/update", Some(SPARQL_UPDATE), "CLEAR ALL"))?.expect_success()
+            }
+        ),
+        case!(
+            "w3c/bad_update_get",
+            "invoke update operation with GET",
+            with_update,
+            |ctx| { send(ctx, get("/update?update=CLEAR%20ALL", &[]))?.expect_client_error() }
+        ),
+        case!(
+            "w3c/bad_multiple_updates",
+            "invoke update operation with more than one update string",
+            with_update,
+            |ctx| {
+                send(
+                    ctx,
+                    post(
+                        "/update",
+                        Some(FORM),
+                        "update=CLEAR%20NAMED&update=CLEAR%20DEFAULT",
+                    ),
+                )?
+                .expect_client_error()
+            }
+        ),
+        case!(
+            "w3c/bad_update_wrong_media_type",
+            "invoke update operation with a POST with media type that's not url-encoded or application/sparql-update",
+            with_update,
+            |ctx| {
+                send(ctx, post("/update", Some("text/plain"), "CLEAR NAMED"))?.expect_client_error()
+            }
+        ),
+        case!(
+            "w3c/bad_update_missing_form_type",
+            "invoke update operation with url-encoded body, but without application/x-www-form-urlencoded media type",
+            with_update,
+            |ctx| {
+                send(ctx, post("/update", None, "update=CLEAR%20NAMED"))?.expect_client_error()
+            }
+        ),
+        case!(
+            "w3c/bad_update_non_utf8",
+            "invoke update operation with direct POST, but with a non-UTF8 encoding",
+            with_update,
+            |ctx| {
+                // UTF-16, little-endian, after its byte order mark.
+                let mut body = vec![0xFF, 0xFE];
+                body.extend("CLEAR NAMED".encode_utf16().flat_map(u16::to_le_bytes));
+                send(
+                    ctx,
+                    request(
+                        Method::POST,
+                        "/update",
+                        &[(
+                            CONTENT_TYPE.as_str(),
+                            "application/sparql-update; charset=UTF-16",
+                        )],
+                        body,
+                    ),
+                )?
+                .expect_client_error()
+            }
+        ),
+        case!(
+            "w3c/bad_update_syntax",
+            "invoke update operation with invalid update syntax",
+            with_update,
+            |ctx| {
+                send(ctx, post("/update", Some(FORM), "update=CLEAR%20XYZ"))?.expect_client_error()
+            }
+        ),
+        case!(
+            "w3c/bad_update_dataset_conflict",
+            "invoke update with both using-graph-uri/using-named-graph-uri parameter and USING/WITH clause",
+            with_update,
+            |ctx| {
+                let update = "PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+WITH <http://example/addresses>
+DELETE { ?person foaf:givenName 'Bill' }
+INSERT { ?person foaf:givenName 'William' }
+WHERE { ?person foaf:givenName 'Bill' }";
+                let body = format!(
+                    "using-named-graph-uri={}&update={}",
+                    encode("http://example/people"),
+                    encode(update)
+                );
+                send(ctx, post("/update", Some(FORM), &body))?.expect_client_error()
+            }
+        ),
+        // de's: what an update service has to do, whichever operations it runs.
+        case!(
+            "update/insert_data_then_drop",
+            "INSERT DATA creates a graph that queries see, and DROP GRAPH removes it",
+            with_update,
+            |ctx| {
+                let graph = "http://example.org/endpoint-kit/inserted";
+                let ask_uri = query_uri(&format!("ASK {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}"), &[]);
+                let insert = format!(
+                    "INSERT DATA {{ GRAPH <{graph}> {{ <{graph}> <http://purl.org/dc/terms/title> \"inserted\" }} }}"
+                );
+                send(ctx, post("/update", Some(SPARQL_UPDATE), &insert))?.expect_success()?;
+                if !ask(ctx, &ask_uri)? {
+                    return Err("a query didn't see the graph after INSERT DATA".to_string());
+                }
+                let drop = format!("DROP GRAPH <{graph}>");
+                send(ctx, post("/update", Some(SPARQL_UPDATE), &drop))?.expect_success()?;
+                if ask(ctx, &ask_uri)? {
+                    return Err("a query still saw the graph after DROP GRAPH".to_string());
+                }
+                Ok(())
+            }
+        ),
+        case!(
+            "update/service_description",
+            "GET /update describes a SPARQL 1.1 Update service",
+            with_update,
+            |ctx| {
+                let answer = send(
+                    ctx,
+                    get("/update", &[(ACCEPT.as_str(), "application/n-triples")]),
+                )?;
+                answer.expect_status(StatusCode::OK)?;
+                let triples = triples(&answer)?;
+                let sd = "http://www.w3.org/ns/sparql-service-description#";
+                let needed = format!("<{sd}supportedLanguage> <{sd}SPARQL11Update>");
+                if triples.iter().any(|t| t.contains(&needed)) {
+                    Ok(())
+                } else {
+                    Err(format!("no triple with {needed} in {triples:?}"))
+                }
+            }
+        ),
+    ]
+}
+
+/// Runs `update` with the protocol parameters `params`, then expects `ask`
+/// to be true.
+fn update_then_ask(
+    ctx: &Ctx<'_>,
+    params: &[(&str, &str)],
+    update: &str,
+    ask: &str,
+) -> Result<(), String> {
+    send(
+        ctx,
+        post(&params_uri("/update", params), Some(SPARQL_UPDATE), update),
+    )?
+    .expect_success()?;
+    let answer = send(ctx, post("/query", Some(SPARQL_QUERY), ask))?;
+    answer.expect_success()?;
+    if boolean(&answer)? {
+        Ok(())
+    } else {
+        Err(format!("after the update, {ask} was false"))
+    }
 }
 
 /// One triple naming `graph`, to tell graphs apart, in N-Triples.

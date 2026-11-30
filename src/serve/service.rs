@@ -12,6 +12,7 @@ use super::{
         url_query,
     },
     store::{self, GraphStoreWrite, is_store_path},
+    update::{self, UpdateExecutor},
 };
 use crate::service_description::{EndpointKind, generate_service_description};
 use http::{
@@ -75,8 +76,10 @@ pub trait Routes: Send + Sync + 'static {
 ///
 /// It answers SPARQL 1.1 Protocol queries on `/query`, with GET or POST, and
 /// the service description on `GET /query` without a query; other methods
-/// get 405. `/update` answers 501, whatever the method, and so does `/store`
-/// unless [`ServiceOptions::graph_store_read`] has it answer the Graph Store
+/// get 405. `/update` answers 501, whatever the method, unless
+/// [`with_update`](Self::with_update) gives it an executor for SPARQL
+/// Update. `/store` answers 501 too, unless
+/// [`ServiceOptions::graph_store_read`] has it answer the Graph Store
 /// Protocol's GET and HEAD, or [`with_graph_store`](Self::with_graph_store)
 /// gives it a writer for PUT, POST and DELETE as well. [`Routes`] add other
 /// paths. It doesn't depend on any HTTP server:
@@ -90,6 +93,7 @@ pub struct SparqlService {
     options: ServiceOptions,
     routes: Vec<Box<dyn Routes>>,
     graph_store: Option<Box<dyn GraphStoreWrite>>,
+    update: Option<Box<dyn UpdateExecutor>>,
 }
 
 impl SparqlService {
@@ -99,6 +103,7 @@ impl SparqlService {
             options: ServiceOptions::default(),
             routes: Vec::new(),
             graph_store: None,
+            update: None,
         }
     }
 
@@ -121,6 +126,14 @@ impl SparqlService {
     #[must_use]
     pub fn with_graph_store(mut self, writer: impl GraphStoreWrite) -> Self {
         self.graph_store = Some(Box::new(writer));
+        self
+    }
+
+    /// Sends SPARQL Update requests, POST on `/update`, to `executor`.
+    /// GET on `/update` then answers the update service's description.
+    #[must_use]
+    pub fn with_update(mut self, executor: impl UpdateExecutor) -> Self {
+        self.update = Some(Box::new(executor));
         self
     }
 
@@ -221,9 +234,12 @@ impl SparqlService {
                 "/query",
                 &[Method::GET, Method::POST],
             )),
-            ("/update", _) => Err(not_implemented(
-                "SPARQL Update is not supported by this server",
-            )),
+            ("/update", _) => match &self.update {
+                Some(executor) => update::handle(executor.as_ref(), request, options),
+                None => Err(not_implemented(
+                    "SPARQL Update is not supported by this server",
+                )),
+            },
             (path, _method) if is_store_path(path) => self.graph_store(request),
             _ => Err(HttpError::new(
                 StatusCode::NOT_FOUND,

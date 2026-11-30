@@ -12,7 +12,7 @@
 mod server_tests {
     use de::serve::{
         GraphStoreWrite, HdtDirectory, HttpError, RequestBody, ResponseBody, ServiceOptions,
-        SparqlService, StoreGraph, Triples, Written, Yasgui,
+        SparqlService, StoreGraph, Triples, UpdateExecutor, Written, Yasgui,
     };
     use de::sparql::AggregateHdt;
     use http::{Method, Request, StatusCode};
@@ -1289,6 +1289,227 @@ mod server_tests {
             );
             assert_eq!(status, StatusCode::BAD_REQUEST, "{method}");
         }
+        Ok(())
+    }
+
+    /// An executor that records the updates it's given, and answers with
+    /// `answer`.
+    #[derive(Clone)]
+    struct UpdateRecorder {
+        updates: std::sync::Arc<std::sync::Mutex<Vec<spargebra::Update>>>,
+        answer: Result<(), HttpError>,
+    }
+
+    impl UpdateRecorder {
+        fn answering(answer: Result<(), HttpError>) -> Self {
+            Self {
+                updates: std::sync::Arc::default(),
+                answer,
+            }
+        }
+
+        fn updates(&self) -> Vec<spargebra::Update> {
+            self.updates.lock().unwrap().clone()
+        }
+    }
+
+    impl UpdateExecutor for UpdateRecorder {
+        fn execute(&self, update: &spargebra::Update) -> Result<(), HttpError> {
+            self.updates.lock().unwrap().push(update.clone());
+            self.answer.clone()
+        }
+    }
+
+    async fn updating_service(
+        executor: impl UpdateExecutor,
+    ) -> anyhow::Result<(tempfile::TempDir, SparqlService)> {
+        let (tmp_dir, store) = setup_test_store().await?;
+        let service = SparqlService::new(HdtDirectory::with_store(store, tmp_dir.path()))
+            .with_update(executor);
+        Ok((tmp_dir, service))
+    }
+
+    /// An update sent directly or in a form reaches the executor parsed,
+    /// with relative IRIs resolved against the request's URL, and gets 204.
+    #[tokio::test]
+    async fn test_update_reaches_the_executor() -> anyhow::Result<()> {
+        use spargebra::{GraphUpdateOperation, algebra::GraphTarget};
+
+        let recorder = UpdateRecorder::answering(Ok(()));
+        let (_tmp_dir, service) = updating_service(recorder.clone()).await?;
+        let direct = answer(
+            &service,
+            Method::POST,
+            "http://localhost/update",
+            Some("application/sparql-update"),
+            "INSERT DATA { GRAPH <g> { <s> <p> <o> } }",
+        );
+        assert_eq!(direct.0, StatusCode::NO_CONTENT);
+        let form = answer(
+            &service,
+            Method::POST,
+            "http://localhost/update",
+            Some("application/x-www-form-urlencoded"),
+            "update=DROP%20GRAPH%20%3Chttp%3A%2F%2Fexample.org%2Fg%3E",
+        );
+        assert_eq!(form.0, StatusCode::NO_CONTENT);
+        let updates = recorder.updates();
+        assert_eq!(updates.len(), 2);
+        let GraphUpdateOperation::InsertData { data } = &updates[0].operations[0] else {
+            panic!("expected INSERT DATA, got {}", updates[0]);
+        };
+        let localhost = |path: &str| oxrdf::NamedNode::new(format!("http://localhost/{path}"));
+        assert_eq!(
+            data[0].graph_name,
+            spargebra::term::GraphName::NamedNode(localhost("g")?)
+        );
+        assert_eq!(data[0].subject, localhost("s")?.into());
+        let GraphUpdateOperation::Drop { graph, silent } = &updates[1].operations[0] else {
+            panic!("expected DROP, got {}", updates[1]);
+        };
+        assert_eq!(
+            *graph,
+            GraphTarget::NamedNode(oxrdf::NamedNode::new("http://example.org/g")?)
+        );
+        assert!(!silent);
+        Ok(())
+    }
+
+    /// The protocol's using-graph-uri and using-named-graph-uri become the
+    /// dataset of each DELETE/INSERT, and can't be given with an update that
+    /// has a dataset of its own.
+    #[tokio::test]
+    async fn test_update_protocol_dataset() -> anyhow::Result<()> {
+        use spargebra::{GraphUpdateOperation, algebra::QueryDataset};
+
+        let recorder = UpdateRecorder::answering(Ok(()));
+        let (_tmp_dir, service) = updating_service(recorder.clone()).await?;
+        let uri = "http://localhost/update?using-graph-uri=http%3A%2F%2Fexample.org%2Fa&using-named-graph-uri=http%3A%2F%2Fexample.org%2Fb";
+        let update = "INSERT { GRAPH <http://example.org/c> { ?s ?p ?o } } WHERE { ?s ?p ?o }";
+        let (status, _) = answer(
+            &service,
+            Method::POST,
+            uri,
+            Some("application/sparql-update"),
+            update,
+        );
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let updates = recorder.updates();
+        let GraphUpdateOperation::DeleteInsert { using, .. } = &updates[0].operations[0] else {
+            panic!("expected a DELETE/INSERT, got {:?}", updates[0]);
+        };
+        assert_eq!(
+            *using,
+            Some(QueryDataset {
+                default: vec![oxrdf::NamedNode::new("http://example.org/a")?],
+                named: Some(vec![oxrdf::NamedNode::new("http://example.org/b")?]),
+            })
+        );
+
+        for own in [
+            "WITH <http://example.org/c> INSERT { ?s ?p ?o } WHERE { ?s ?p ?o }",
+            "INSERT { GRAPH <http://example.org/c> { ?s ?p ?o } } USING <http://example.org/a> WHERE { ?s ?p ?o }",
+        ] {
+            let (status, _) = answer(
+                &service,
+                Method::POST,
+                uri,
+                Some("application/sparql-update"),
+                own,
+            );
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{own}");
+        }
+        assert_eq!(recorder.updates().len(), 1);
+        Ok(())
+    }
+
+    /// Requests the service turns away never reach the executor.
+    #[tokio::test]
+    async fn test_update_turns_away_bad_requests() -> anyhow::Result<()> {
+        let recorder = UpdateRecorder::answering(Ok(()));
+        let (_tmp_dir, service) = updating_service(recorder.clone()).await?;
+        let update = "http://localhost/update";
+        let form = Some("application/x-www-form-urlencoded");
+        for (method, uri, content_type, body, status) in [
+            (Method::POST, update, form, "", StatusCode::BAD_REQUEST),
+            (
+                Method::POST,
+                update,
+                form,
+                "update=CLEAR%20ALL&update=CLEAR%20ALL",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::POST,
+                update,
+                form,
+                "update=CLEAR%20XYZ",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::POST,
+                update,
+                None,
+                "update=CLEAR%20ALL",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::POST,
+                update,
+                Some("text/plain"),
+                "CLEAR ALL",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                Method::GET,
+                "http://localhost/update?update=CLEAR%20ALL",
+                None,
+                "",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::PUT,
+                update,
+                form,
+                "update=CLEAR%20ALL",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let (answered, headers) = answer(&service, method.clone(), uri, content_type, body);
+            assert_eq!(answered, status, "{method} {uri} {body}");
+            if status == StatusCode::METHOD_NOT_ALLOWED {
+                assert_eq!(headers.get("allow").unwrap(), "GET, POST");
+            }
+        }
+        assert_eq!(recorder.updates().len(), 0);
+        Ok(())
+    }
+
+    /// The executor's error is the answer, and GET describes the service.
+    #[tokio::test]
+    async fn test_update_executor_error_and_description() -> anyhow::Result<()> {
+        let recorder = UpdateRecorder::answering(Err(HttpError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "CLEAR ALL is not supported",
+        )));
+        let (_tmp_dir, service) = updating_service(recorder).await?;
+        let (status, _) = answer(
+            &service,
+            Method::POST,
+            "http://localhost/update",
+            Some("application/sparql-update"),
+            "CLEAR ALL",
+        );
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+
+        let mut request = Request::get("http://localhost/update")
+            .header("Accept", "application/n-triples")
+            .body(RequestBody::empty())?;
+        let body = read_body(handle_response(service.try_handle(&mut request))?)?;
+        assert!(
+            body.contains("<http://www.w3.org/ns/sparql-service-description#SPARQL11Update>"),
+            "{body}"
+        );
         Ok(())
     }
 

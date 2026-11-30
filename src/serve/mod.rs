@@ -32,6 +32,8 @@
 //! * `store` answers the Graph Store Protocol on `/store`: its reads when
 //!   [`ServiceOptions::graph_store_read`] turns them on, and its writes
 //!   through a [`GraphStoreWrite`] a server gives the service.
+//! * `update` reads SPARQL Update requests on `/update`, for an
+//!   [`UpdateExecutor`] a server gives the service to run.
 //! * `dataset` is what a data source implements; `hdt_dir` is de's.
 //! * `axum` runs a service on axum and hyper, with `server`'s settings and
 //!   `de serve`'s service; `ui` is the query page.
@@ -49,6 +51,7 @@ mod service;
 mod store;
 mod stream;
 mod ui;
+mod update;
 
 pub use body::{RequestBody, ResponseBody};
 pub use dataset::{DatasetSelection, DatasetSource, EvalOptions, ServeDataset};
@@ -58,3 +61,4 @@ pub use server::ServerConfig;
 pub use service::{Routes, ServiceOptions, SparqlService};
 pub use store::{GraphStoreWrite, StoreGraph, Triples, Written};
 pub use ui::Yasgui;
+pub use update::UpdateExecutor;

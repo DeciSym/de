@@ -32,9 +32,9 @@
 //! settings to configure the server with: small graphs for the protocol
 //! cases, larger ones for the contracts, the slow graph for the timeout
 //! contract, the only server with a query timeout, and then no graphs, for
-//! the cases that write through the Graph Store Protocol. A set whose cases
-//! all skip, as the write cases do for a server without the protocol, gets
-//! no server. Use a fresh server each time. [`SpawnedServer`] and [`HttpTarget`] run the same cases against a
+//! the cases that write, through the Graph Store Protocol and SPARQL Update.
+//! A set whose cases all skip, as the write cases do for a read-only server,
+//! gets no server. Use a fresh server each time. [`SpawnedServer`] and [`HttpTarget`] run the same cases against a
 //! server binary over a socket.
 //!
 //! See `cases.rs` for where each case comes from, and `contracts.rs` for the
@@ -182,7 +182,10 @@ impl Suite {
             ),
             (
                 fixtures::store(&dir.path().join("store"))?,
-                cases::store_write_cases(),
+                cases::store_write_cases()
+                    .into_iter()
+                    .chain(cases::update_cases())
+                    .collect(),
                 ServiceSettings::default(),
             ),
         ] {
