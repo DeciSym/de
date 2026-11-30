@@ -28,11 +28,13 @@
 //! report.check()?;
 //! ```
 //!
-//! The factory is called three times, each with a fixture set and the
+//! The factory is called up to four times, each with a fixture set and the
 //! settings to configure the server with: small graphs for the protocol
-//! cases, larger ones for the contracts, then the slow graph for the timeout
-//! contract, the only server with a query timeout. Use a fresh server each
-//! time. [`SpawnedServer`] and [`HttpTarget`] run the same cases against a
+//! cases, larger ones for the contracts, the slow graph for the timeout
+//! contract, the only server with a query timeout, and then no graphs, for
+//! the cases that write through the Graph Store Protocol. A set whose cases
+//! all skip, as the write cases do for a server without the protocol, gets
+//! no server. Use a fresh server each time. [`SpawnedServer`] and [`HttpTarget`] run the same cases against a
 //! server binary over a socket.
 //!
 //! See `cases.rs` for where each case comes from, and `contracts.rs` for the
@@ -178,18 +180,32 @@ impl Suite {
                 contracts::timeout_cases(),
                 timed,
             ),
+            (
+                fixtures::store(&dir.path().join("store"))?,
+                cases::store_write_cases(),
+                ServiceSettings::default(),
+            ),
         ] {
-            let target: Arc<dyn Target> = Arc::from(factory(&fixtures, &settings)?);
-            let _stop = StopOnDrop(Arc::clone(&target));
-            let ctx = cases::Ctx {
-                target: &target,
-                settings: &settings,
-                allocator: self.allocator,
+            let skips: Vec<Option<&'static str>> = cases
+                .iter()
+                .map(|case| (case.skip_unless)(&self.capabilities))
+                .collect();
+            let target: Option<Arc<dyn Target>> = if skips.iter().all(Option::is_some) {
+                None
+            } else {
+                Some(Arc::from(factory(&fixtures, &settings)?))
             };
-            for case in cases {
-                let outcome = match (case.skip_unless)(&self.capabilities) {
-                    Some(reason) => Outcome::Skip(reason.to_string()),
-                    None => (case.run)(&ctx),
+            let _stop = target.as_ref().map(|target| StopOnDrop(Arc::clone(target)));
+            for (case, skip) in cases.into_iter().zip(skips) {
+                let outcome = match (skip, &target) {
+                    (Some(reason), _) => Outcome::Skip(reason.to_string()),
+                    (None, Some(target)) => (case.run)(&cases::Ctx {
+                        target,
+                        settings: &settings,
+                        allocator: self.allocator,
+                    }),
+                    // A set with a case to run gets a server, so this doesn't happen.
+                    (None, None) => Outcome::Fail("no server was built for the case".to_string()),
                 };
                 results.push(CaseResult {
                     id: case.id,

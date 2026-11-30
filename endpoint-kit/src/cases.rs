@@ -17,9 +17,19 @@
 //!   `VALUES` so the fixtures don't change their answers.
 //! * `de/…` — behaviour the protocol requires that the W3C cases don't pin
 //!   down, found by reading the server code.
+//! * `gsp/…` — the W3C SPARQL 1.1 Graph Store HTTP Protocol tests
+//!   (`rdf-tests/sparql/sparql11/http-rdf-update/manifest.ttl`), each write
+//!   with the GET that checks it, and the steps oxigraph's
+//!   `graph_store_protocol` test adds. They run against a store that starts
+//!   empty, and each case writes graphs of its own, so a failure doesn't
+//!   carry into the next. Two upstream answers are copy-paste slips, and
+//!   those cases check what their names describe (noted on each).
+//!   `POST - multipart/form-data` isn't here: neither `de` nor oxigraph takes
+//!   multipart bodies.
 //! * `store/…` — the Graph Store Protocol's reads (GET and HEAD on `/store`)
-//!   over the fixture graphs, for a server that answers them. Reading the
-//!   whole store with `GET /store` is `oxigraph serve`'s, not the protocol's.
+//!   over the fixture graphs, for a server that answers them, and the writes
+//!   that the W3C cases don't pin down. Reading the whole store with
+//!   `GET /store` is `oxigraph serve`'s, not the protocol's.
 //! * `readonly/…` — a server without SPARQL Update or the Graph Store
 //!   Protocol answers 501 on those endpoints.
 
@@ -31,6 +41,8 @@ use crate::target::Target;
 use crate::{Capabilities, ServiceSettings};
 use http::header::{ACCEPT, ALLOW, CONTENT_TYPE};
 use http::{HeaderMap, Method, Request, StatusCode};
+use oxrdf::dataset::CanonicalizationAlgorithm;
+use oxrdf::{Graph, Triple};
 use oxrdfio::{RdfFormat, RdfParser};
 use sparesults::{QueryResultsFormat, QueryResultsParser, ReaderQueryResultsParserOutput};
 use std::collections::BTreeSet;
@@ -94,6 +106,18 @@ fn with_graph_store_read(c: &Capabilities) -> Option<&'static str> {
 
 fn union_default_with_graph_store_read(c: &Capabilities) -> Option<&'static str> {
     with_graph_store_read(c).or_else(|| union_default(c))
+}
+
+fn with_graph_store(c: &Capabilities) -> Option<&'static str> {
+    (!c.graph_store).then_some("the server doesn't write through the Graph Store Protocol")
+}
+
+fn with_graph_store_and_own_default_graph(c: &Capabilities) -> Option<&'static str> {
+    with_graph_store(c).or_else(|| {
+        c.union_default_graph.then_some(
+            "the server's default graph is the union of its graphs, which a PUT can't replace",
+        )
+    })
 }
 
 fn with_cors(c: &Capabilities) -> Option<&'static str> {
@@ -841,6 +865,376 @@ pub(crate) fn protocol_cases() -> Vec<Case> {
     ]
 }
 
+/// The person the W3C Graph Store Protocol tests describe, there
+/// `<http://$HOST$/$GRAPHSTORE$/person/1>`.
+const PERSON: &str = "http://example.org/endpoint-kit/person/1";
+const FOAF_NAME: &str = "http://xmlns.com/foaf/0.1/name";
+const TURTLE: &str = "text/turtle";
+const TURTLE_UTF8: &str = "text/turtle; charset=utf-8";
+
+/// The W3C tests' anonymous person, Alice.
+const ALICE: &str = "@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+@prefix v: <http://www.w3.org/2006/vcard/ns#> .
+
+[]  a foaf:Person;
+    foaf:businessCard [
+        a v:VCard;
+        v:given-name \"Alice\"
+    ] .
+";
+
+/// The W3C tests' person, with a business card for `name`.
+fn person_with_card(name: &str) -> String {
+    format!(
+        "@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+@prefix v: <http://www.w3.org/2006/vcard/ns#> .
+
+<{PERSON}> a foaf:Person;
+    foaf:businessCard [
+        a v:VCard;
+        v:fn \"{name}\"
+    ].
+"
+    )
+}
+
+/// The Graph Store Protocol's writes, against a store that starts empty.
+// A table of cases; splitting it would only scatter it.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn store_write_cases() -> Vec<Case> {
+    vec![
+        // W3C SPARQL 1.1 Graph Store HTTP Protocol: each write with the GET
+        // that checks it.
+        case!(
+            "gsp/put_initial_state",
+            "PUT of a new graph is 201, and a GET by ?graph= reads it back",
+            with_graph_store,
+            |ctx| {
+                let path = "/store/gsp/put-initial-state/person/1.ttl";
+                put_turtle(ctx, path, &person_with_card("John Doe"))?
+                    .expect_status(StatusCode::CREATED)?;
+                // The test names the graph by its absolute IRI, which the kit
+                // can't know for every target. A relative IRI resolves
+                // against the request, to the same graph.
+                let uri = params_uri("/store", &[("graph", path)]);
+                expect_graph(&get_turtle(ctx, &uri)?, &person_with_card("John Doe"))
+            }
+        ),
+        case!(
+            "gsp/put_graph_already_in_store",
+            "PUT of a graph that exists is 204, and replaces its triples",
+            with_graph_store,
+            |ctx| {
+                let path = "/store/gsp/put-graph-already-in-store/person/1.ttl";
+                put_turtle(ctx, path, &person_with_card("John Doe"))?
+                    .expect_status(StatusCode::CREATED)?;
+                put_turtle(ctx, path, &person_with_card("Jane Doe"))?
+                    .expect_status(StatusCode::NO_CONTENT)?;
+                expect_graph(&get_turtle(ctx, path)?, &person_with_card("Jane Doe"))
+            }
+        ),
+        case!(
+            "gsp/put_default_graph",
+            "PUT ?default replaces the default graph",
+            with_graph_store_and_own_default_graph,
+            |ctx| {
+                // The test expects 201. A store whose default graph always
+                // exists, as oxigraph's does, answers 204.
+                put_turtle(ctx, "/store?default", ALICE)?
+                    .expect_status_in(&[StatusCode::CREATED, StatusCode::NO_CONTENT])?;
+                expect_graph(&get_turtle(ctx, "/store?default")?, ALICE)
+            }
+        ),
+        case!(
+            "gsp/put_mismatched_payload",
+            "PUT of a body that isn't the RDF its Content-Type names is 400, and leaves the graph as it was",
+            with_graph_store,
+            |ctx| {
+                // Upstream's body is valid Turtle, a copy of the test before
+                // it. This checks what the name says, as oxigraph's test does.
+                let path = "/store/gsp/put-mismatched-payload/person/1.ttl";
+                put_turtle(ctx, path, &person_with_card("John Doe"))?
+                    .expect_status(StatusCode::CREATED)?;
+                put_turtle(ctx, path, "@prefix foo")?.expect_status(StatusCode::BAD_REQUEST)?;
+                expect_graph(&get_turtle(ctx, path)?, &person_with_card("John Doe"))
+            }
+        ),
+        case!(
+            "gsp/put_empty_graph",
+            "PUT of an empty body creates an empty graph, which a PUT then replaces",
+            with_graph_store,
+            |ctx| {
+                // Steps oxigraph's test adds to the W3C ones.
+                let path = "/store/gsp/put-empty-graph/person/2.ttl";
+                put_turtle(ctx, path, "")?.expect_status(StatusCode::CREATED)?;
+                expect_graph(&get_turtle(ctx, path)?, "")?;
+                put_turtle(ctx, path, ALICE)?.expect_status(StatusCode::NO_CONTENT)?;
+                expect_graph(&get_turtle(ctx, path)?, ALICE)
+            }
+        ),
+        case!(
+            "gsp/delete_existing_graph",
+            "DELETE of a graph is 200 or 204, and a GET of it is then 404",
+            with_graph_store,
+            |ctx| {
+                let path = "/store/gsp/delete-existing-graph/person/2.ttl";
+                put_turtle(ctx, path, ALICE)?.expect_status(StatusCode::CREATED)?;
+                send(ctx, delete(path))?
+                    .expect_status_in(&[StatusCode::OK, StatusCode::NO_CONTENT])?;
+                send(ctx, get(path, &[]))?.expect_status(StatusCode::NOT_FOUND)
+            }
+        ),
+        case!(
+            "gsp/delete_nonexistent_graph",
+            "DELETE of a graph that doesn't exist is 404",
+            with_graph_store,
+            |ctx| {
+                send(
+                    ctx,
+                    delete("/store/gsp/delete-nonexistent-graph/person/2.ttl"),
+                )?
+                .expect_status(StatusCode::NOT_FOUND)
+            }
+        ),
+        case!(
+            "gsp/post_existing_graph",
+            "POST to a graph adds its triples to those the graph has",
+            with_graph_store,
+            |ctx| {
+                // Upstream expects the graph as it was before the POST, a
+                // copy-paste slip. This checks the merge the protocol asks for.
+                let path = "/store/gsp/post-existing-graph/person/1.ttl";
+                let card = person_with_card("Jane Doe");
+                put_turtle(ctx, path, &card)?.expect_status(StatusCode::CREATED)?;
+                let name = format!("<{PERSON}> <{FOAF_NAME}> \"Jane Doe\" .\n");
+                send(ctx, post(path, Some(TURTLE_UTF8), &name))?
+                    .expect_status_in(&[StatusCode::OK, StatusCode::NO_CONTENT])?;
+                expect_graph(&get_turtle(ctx, path)?, &format!("{card}{name}"))
+            }
+        ),
+        case!(
+            "gsp/post_create_new_graph",
+            "POST to /store creates a graph, 201 with its Location, and a POST of nothing to it changes nothing",
+            with_graph_store,
+            |ctx| {
+                let answer = send(ctx, post("/store", Some(TURTLE_UTF8), ALICE))?;
+                answer.expect_status(StatusCode::CREATED)?;
+                let path = location_path(answer.header("location")?)?;
+                expect_graph(&get_turtle(ctx, &path)?, ALICE)?;
+                // oxigraph's test adds these: POST - empty graph to existing
+                // graph, then the test's GET of POST - after noop.
+                send(ctx, post(&path, Some(TURTLE_UTF8), ""))?
+                    .expect_status_in(&[StatusCode::OK, StatusCode::NO_CONTENT])?;
+                expect_graph(&get_turtle(ctx, &path)?, ALICE)
+            }
+        ),
+        case!(
+            "gsp/head_on_an_existing_graph",
+            "HEAD on a graph is 200, with a Content-Type and no body",
+            with_graph_store,
+            |ctx| {
+                let path = "/store/gsp/head-on-an-existing-graph/person/1.ttl";
+                put_turtle(ctx, path, &person_with_card("Jane Doe"))?
+                    .expect_status(StatusCode::CREATED)?;
+                let answer = send(ctx, request(Method::HEAD, path, &[], Vec::new()))?;
+                answer.expect_status(StatusCode::OK)?;
+                if answer.media_type().is_empty() {
+                    return Err("the answer has no Content-Type".to_string());
+                }
+                expect_no_body(&answer)
+            }
+        ),
+        case!(
+            "gsp/head_on_a_nonexisting_graph",
+            "HEAD on a graph that doesn't exist is 404",
+            with_graph_store,
+            |ctx| {
+                let path = "/store/gsp/head-on-a-nonexisting-graph/person/4.ttl";
+                send(ctx, request(Method::HEAD, path, &[], Vec::new()))?
+                    .expect_status(StatusCode::NOT_FOUND)
+            }
+        ),
+        // Writes that the W3C cases don't pin down.
+        case!(
+            "store/graphs_whose_iris_end_alike",
+            "graphs whose IRIs end in the same path segment keep their own triples",
+            with_graph_store,
+            |ctx| {
+                let graphs = [
+                    "http://example.org/endpoint-kit/a/data",
+                    "http://example.org/endpoint-kit/b/data",
+                    "http://example.org/endpoint-kit/b/data.ttl",
+                ];
+                for graph in graphs {
+                    let uri = params_uri("/store", &[("graph", graph)]);
+                    send(
+                        ctx,
+                        request(
+                            Method::PUT,
+                            &uri,
+                            &[(CONTENT_TYPE.as_str(), "application/n-triples")],
+                            graph_title(graph).into_bytes(),
+                        ),
+                    )?
+                    .expect_status(StatusCode::CREATED)?;
+                }
+                for graph in graphs {
+                    let uri = params_uri("/store", &[("graph", graph)]);
+                    expect_graph(&get_turtle(ctx, &uri)?, &graph_title(graph))
+                        .map_err(|why| format!("{graph}: {why}"))?;
+                }
+                Ok(())
+            }
+        ),
+        case!(
+            "store/relative_iris_resolve_against_the_graph",
+            "relative IRIs in a written body resolve against the graph's IRI",
+            with_graph_store,
+            |ctx| {
+                // From oxigraph's graph_store_base_url test.
+                let graph = "http://example.org/endpoint-kit/base/graph";
+                let uri = params_uri("/store", &[("graph", graph)]);
+                put_turtle(ctx, &uri, "<> <p> <o> .")?.expect_status(StatusCode::CREATED)?;
+                expect_graph(
+                    &get_turtle(ctx, &uri)?,
+                    &format!(
+                        "<{graph}> <http://example.org/endpoint-kit/base/p> <http://example.org/endpoint-kit/base/o> ."
+                    ),
+                )
+            }
+        ),
+        case!(
+            "store/put_unsupported_media_type",
+            "PUT with a Content-Type that isn't an RDF format is 415",
+            with_graph_store,
+            |ctx| {
+                let uri = params_uri(
+                    "/store",
+                    &[("graph", "http://example.org/endpoint-kit/text")],
+                );
+                send(
+                    ctx,
+                    request(
+                        Method::PUT,
+                        &uri,
+                        // Not text/plain, which N-Triples once was.
+                        &[(CONTENT_TYPE.as_str(), "application/pdf")],
+                        b"not RDF".to_vec(),
+                    ),
+                )?
+                .expect_status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+            }
+        ),
+        case!(
+            "store/put_without_content_type",
+            "PUT without a Content-Type is 400",
+            with_graph_store,
+            |ctx| {
+                let uri = params_uri(
+                    "/store",
+                    &[("graph", "http://example.org/endpoint-kit/untyped")],
+                );
+                send(
+                    ctx,
+                    request(Method::PUT, &uri, &[], ALICE.as_bytes().to_vec()),
+                )?
+                .expect_status(StatusCode::BAD_REQUEST)
+            }
+        ),
+        case!(
+            "store/queries_see_writes",
+            "a query sees a graph once it's PUT, and no longer once it's deleted",
+            with_graph_store,
+            |ctx| {
+                let graph = "http://example.org/endpoint-kit/queried";
+                let ask_uri = query_uri(&format!("ASK {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}"), &[]);
+                let uri = params_uri("/store", &[("graph", graph)]);
+                put_turtle(ctx, &uri, &graph_title(graph))?.expect_status(StatusCode::CREATED)?;
+                if !ask(ctx, &ask_uri)? {
+                    return Err("a query didn't see the graph after its PUT".to_string());
+                }
+                send(ctx, delete(&uri))?
+                    .expect_status_in(&[StatusCode::OK, StatusCode::NO_CONTENT])?;
+                if ask(ctx, &ask_uri)? {
+                    return Err("a query still saw the graph after its DELETE".to_string());
+                }
+                Ok(())
+            }
+        ),
+    ]
+}
+
+/// One triple naming `graph`, to tell graphs apart, in N-Triples.
+fn graph_title(graph: &str) -> String {
+    format!("<{graph}> <http://purl.org/dc/terms/title> \"{graph}\" .\n")
+}
+
+fn put_turtle(ctx: &Ctx<'_>, uri: &str, body: &str) -> Result<Answer, String> {
+    send(
+        ctx,
+        request(
+            Method::PUT,
+            uri,
+            &[(CONTENT_TYPE.as_str(), TURTLE_UTF8)],
+            body.as_bytes().to_vec(),
+        ),
+    )
+}
+
+fn get_turtle(ctx: &Ctx<'_>, uri: &str) -> Result<Answer, String> {
+    send(ctx, get(uri, &[(ACCEPT.as_str(), TURTLE)]))
+}
+
+fn delete(uri: &str) -> Request<Vec<u8>> {
+    request(Method::DELETE, uri, &[], Vec::new())
+}
+
+/// A 200 whose body is the graph `expected`, in Turtle, blank node labels
+/// aside.
+fn expect_graph(answer: &Answer, expected: &str) -> Result<(), String> {
+    answer.expect_status(StatusCode::OK)?;
+    let media_type = answer.media_type();
+    let format = RdfFormat::from_media_type(&media_type)
+        .ok_or_else(|| format!("Content-Type {media_type:?} isn't an RDF format"))?;
+    let found = canonical_graph(format, answer.body()?)?;
+    let expected = canonical_graph(RdfFormat::Turtle, expected.as_bytes())?;
+    if found == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "the graph was {{ {found} }}, expected {{ {expected} }}"
+        ))
+    }
+}
+
+/// The graph in `body`, with its blank nodes relabelled canonically, so
+/// that graphs which differ only in their blank nodes' labels compare equal.
+fn canonical_graph(format: RdfFormat, body: &[u8]) -> Result<Graph, String> {
+    let parser = RdfParser::from_format(format)
+        .with_base_iri("http://localhost/store")
+        .map_err(|e| format!("{e}"))?;
+    let mut graph = Graph::new();
+    for quad in parser.for_reader(body) {
+        let quad = quad.map_err(|e| format!("unparsable RDF: {e}"))?;
+        graph.insert(&Triple::from(quad));
+    }
+    graph.canonicalize(CanonicalizationAlgorithm::Unstable);
+    Ok(graph)
+}
+
+/// The path and query of a Location, which is what the kit's targets take.
+fn location_path(location: &str) -> Result<String, String> {
+    if location.starts_with('/') {
+        return Ok(location.to_string());
+    }
+    let url = url::Url::parse(location)
+        .map_err(|e| format!("the Location {location:?} isn't a URL: {e}"))?;
+    Ok(match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    })
+}
+
 const GRAPH_MEDIA_TYPES: &[&str] = &[
     "application/rdf+xml",
     "application/rdf+json",
@@ -924,6 +1318,13 @@ fn empty_select_as(ctx: &Ctx<'_>, accept: &str, media_type: &str) -> Result<(), 
     }
 }
 
+/// The answer to the ASK query at `uri`, a successful one.
+fn ask(ctx: &Ctx<'_>, uri: &str) -> Result<bool, String> {
+    let answer = send(ctx, get(uri, &[]))?;
+    answer.expect_success()?;
+    boolean(&answer)
+}
+
 fn ask_true(answer: &Answer) -> Result<(), String> {
     answer.expect_success()?;
     answer.expect_media_type(&[RESULTS_XML, RESULTS_JSON])?;
@@ -989,6 +1390,27 @@ impl Answer {
         } else {
             Err(format!("expected {status}, got {}", self.describe()))
         }
+    }
+
+    fn expect_status_in(&self, statuses: &[StatusCode]) -> Result<(), String> {
+        if statuses.contains(&self.status) {
+            Ok(())
+        } else {
+            let expected: Vec<String> = statuses.iter().map(ToString::to_string).collect();
+            Err(format!(
+                "expected {}, got {}",
+                expected.join(" or "),
+                self.describe()
+            ))
+        }
+    }
+
+    fn header(&self, name: &str) -> Result<&str, String> {
+        self.headers
+            .get(name)
+            .ok_or_else(|| format!("no {name} header: {}", self.describe()))?
+            .to_str()
+            .map_err(|e| format!("the {name} header isn't ASCII: {e}"))
     }
 
     /// 2xx or 3xx, as the W3C cases put it, with a complete body.

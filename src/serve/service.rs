@@ -11,7 +11,7 @@ use super::{
         configure_and_evaluate_sparql_query, content_type, limited_body, limited_string_body,
         url_query,
     },
-    store::{self, is_store_path},
+    store::{self, GraphStoreWrite, is_store_path},
 };
 use crate::service_description::{EndpointKind, generate_service_description};
 use http::{
@@ -42,8 +42,9 @@ pub struct ServiceOptions {
     pub query_timeout: Option<Duration>,
     /// Answer the Graph Store Protocol's reads, GET and HEAD on `/store`,
     /// from the data source: a graph, the default graph, or every graph.
-    /// Writes there still get 501. Default: false, so `/store` answers 501
-    /// to every method.
+    /// Writes there get 501, unless the service has a writer from
+    /// [`SparqlService::with_graph_store`], which turns the reads on too.
+    /// Default: false, so `/store` answers 501 to every method.
     pub graph_store_read: bool,
 }
 
@@ -76,8 +77,9 @@ pub trait Routes: Send + Sync + 'static {
 /// the service description on `GET /query` without a query; other methods
 /// get 405. `/update` answers 501, whatever the method, and so does `/store`
 /// unless [`ServiceOptions::graph_store_read`] has it answer the Graph Store
-/// Protocol's GET and HEAD. [`Routes`] add other paths. It doesn't depend on
-/// any HTTP server:
+/// Protocol's GET and HEAD, or [`with_graph_store`](Self::with_graph_store)
+/// gives it a writer for PUT, POST and DELETE as well. [`Routes`] add other
+/// paths. It doesn't depend on any HTTP server:
 /// [`axum::spawn`](super::axum::spawn) runs one on axum and hyper.
 ///
 /// A query's response starts once its first results are ready, and then
@@ -87,6 +89,7 @@ pub struct SparqlService {
     source: Arc<dyn DatasetSource>,
     options: ServiceOptions,
     routes: Vec<Box<dyn Routes>>,
+    graph_store: Option<Box<dyn GraphStoreWrite>>,
 }
 
 impl SparqlService {
@@ -95,6 +98,7 @@ impl SparqlService {
             source: Arc::new(source),
             options: ServiceOptions::default(),
             routes: Vec::new(),
+            graph_store: None,
         }
     }
 
@@ -108,6 +112,15 @@ impl SparqlService {
     #[must_use]
     pub fn with_routes(mut self, routes: impl Routes) -> Self {
         self.routes.push(Box::new(routes));
+        self
+    }
+
+    /// Sends the Graph Store Protocol's writes, PUT, POST and DELETE on
+    /// `/store`, to `writer`, and answers the protocol's reads as
+    /// [`ServiceOptions::graph_store_read`] does.
+    #[must_use]
+    pub fn with_graph_store(mut self, writer: impl GraphStoreWrite) -> Self {
+        self.graph_store = Some(Box::new(writer));
         self
     }
 
@@ -226,23 +239,40 @@ impl SparqlService {
     /// Answers a request to `/store`.
     fn graph_store(
         &self,
-        request: &Request<RequestBody>,
+        request: &mut Request<RequestBody>,
     ) -> Result<Response<ResponseBody>, HttpError> {
-        if !self.options.graph_store_read {
+        let writer = self.graph_store.as_deref();
+        if !self.options.graph_store_read && writer.is_none() {
             return Err(not_implemented(
                 "Graph Store Protocol is not supported by this server",
             ));
         }
-        match *request.method() {
-            Method::GET | Method::HEAD => store::read(&self.source, request, &self.options),
-            Method::PUT | Method::POST | Method::DELETE => Err(not_implemented(
+        match (request.method().clone(), writer) {
+            (Method::GET | Method::HEAD, _) => store::read(&self.source, request, &self.options),
+            (Method::PUT | Method::POST | Method::DELETE, Some(writer)) => {
+                store::write(writer, request, &self.options)
+            }
+            (Method::PUT | Method::POST | Method::DELETE, None) => Err(not_implemented(
                 "Writing through the Graph Store Protocol is not supported by this server",
             )),
-            _ => Err(HttpError::method_not_allowed(
-                request.method(),
-                request.uri().path(),
-                &[Method::GET, Method::HEAD],
-            )),
+            (method, writer) => {
+                let allowed: &[Method] = if writer.is_some() {
+                    &[
+                        Method::GET,
+                        Method::HEAD,
+                        Method::PUT,
+                        Method::POST,
+                        Method::DELETE,
+                    ]
+                } else {
+                    &[Method::GET, Method::HEAD]
+                };
+                Err(HttpError::method_not_allowed(
+                    &method,
+                    request.uri().path(),
+                    allowed,
+                ))
+            }
         }
     }
 }

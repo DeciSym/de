@@ -29,8 +29,9 @@
 //!   `negotiate` picks the result format from the Accept header.
 //! * `stream` evaluates the query on a worker thread and streams the results,
 //!   cancelling the query past its timeout or once its response is dropped.
-//! * `store` answers the Graph Store Protocol's reads on `/store`, when
-//!   [`ServiceOptions::graph_store_read`] turns them on.
+//! * `store` answers the Graph Store Protocol on `/store`: its reads when
+//!   [`ServiceOptions::graph_store_read`] turns them on, and its writes
+//!   through a [`GraphStoreWrite`] a server gives the service.
 //! * `dataset` is what a data source implements; `hdt_dir` is de's.
 //! * `axum` runs a service on axum and hyper, with `server`'s settings and
 //!   `de serve`'s service; `ui` is the query page.
@@ -55,4 +56,5 @@ pub use error::HttpError;
 pub use hdt_dir::HdtDirectory;
 pub use server::ServerConfig;
 pub use service::{Routes, ServiceOptions, SparqlService};
+pub use store::{GraphStoreWrite, StoreGraph, Triples, Written};
 pub use ui::Yasgui;

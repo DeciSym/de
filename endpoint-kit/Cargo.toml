@@ -15,6 +15,7 @@ publish = false
 [dependencies]
 anyhow = { version = "1.0", default-features = false }
 http = "1.4"
+oxrdf = "0.3"
 oxrdfio = "0.2"
 sparesults = "0.3"
 tempfile = "3.27"
