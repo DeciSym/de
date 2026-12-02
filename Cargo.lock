@@ -550,6 +550,7 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
+ "libc",
  "log",
  "oxiri",
  "oxrdf",

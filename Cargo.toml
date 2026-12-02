@@ -66,6 +66,9 @@ thiserror = "2.0"
 tokio = { version = "1.49", default-features = false, features = ["full"] }
 url = { version = "2.5" }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dev-dependencies]
 urlencoding = "2.1"
 criterion = { version = "0.5", features = ["async_tokio"] }
@@ -97,6 +100,7 @@ server = [
     "dep:futures-util",
     "dep:hyper",
     "dep:hyper-util",
+    "dep:libc",
     "dep:oxiri",
 ]
 
