@@ -16,6 +16,7 @@ use ::axum::{
     Router, body::Body, extract::Request as AxumRequest, middleware,
     response::Response as AxumResponse,
 };
+use anyhow::Context as _;
 use futures_util::StreamExt as _;
 use http::{
     HeaderValue, Request, Response, StatusCode, Uri,
@@ -31,6 +32,7 @@ use hyper_util::{
 use log::warn;
 use spareval::CancellationToken;
 use std::{
+    collections::HashSet,
     future::Future,
     io::{self, Cursor, IoSlice, Read},
     net::{SocketAddr, ToSocketAddrs},
@@ -236,9 +238,11 @@ struct Limits {
 }
 
 /// Serves `service` over HTTP/1.1 on `bind`, a host and port, on every
-/// address it resolves to, and returns once the server listens. The server
-/// runs on threads of its own until the returned [`AxumServer`] is shut down
-/// or dropped.
+/// address it resolves to that this host can use, and returns once the
+/// server listens. An address the host can't use, such as `::1` with IPv6
+/// turned off, which `localhost` can still resolve to, is left out with a
+/// warning, as long as another one binds. The server runs on threads of its
+/// own until the returned [`AxumServer`] is shut down or dropped.
 ///
 /// It sends `config.server_name` as the `Server` header, and serves at most
 /// `config.max_connections` connections at once. A
@@ -250,15 +254,12 @@ pub fn spawn(
     bind: &str,
     config: &ServerConfig,
 ) -> anyhow::Result<AxumServer> {
-    let mut listeners = Vec::new();
+    let listeners = listen(bind)?;
     let mut addresses = Vec::new();
-    for address in bind.to_socket_addrs()? {
-        let listener = std::net::TcpListener::bind(address)?;
+    for listener in &listeners {
         listener.set_nonblocking(true)?;
         addresses.push(listener.local_addr()?);
-        listeners.push(listener);
     }
-    anyhow::ensure!(!listeners.is_empty(), "{bind} resolves to no address");
     let server_name = HeaderValue::from_str(&config.server_name)?;
     let app = router(service).layer(middleware::map_response(
         move |mut response: AxumResponse| {
@@ -325,6 +326,65 @@ pub fn spawn(
         }
     }
 }
+
+/// Listeners on every address `bind` resolves to that this host can use,
+/// each once, warning of the ones it can't.
+fn listen(bind: &str) -> anyhow::Result<Vec<std::net::TcpListener>> {
+    let resolved = bind
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {bind}"))?;
+    let (listeners, left_out) = bind_usable(resolved)?;
+    anyhow::ensure!(!listeners.is_empty(), "{bind} resolves to no address");
+    for (address, error) in left_out {
+        warn!("not listening at {address}, which {bind} resolves to: {error}");
+    }
+    Ok(listeners)
+}
+
+/// The addresses [`bind_usable`] left out, each with why it couldn't bind.
+type LeftOut = Vec<(SocketAddr, io::Error)>;
+
+/// Binds each of `addresses` once. An address this host can't use is left
+/// out, and returned with its error, unless no address binds; any other
+/// failure is the error.
+fn bind_usable(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+) -> anyhow::Result<(Vec<std::net::TcpListener>, LeftOut)> {
+    let mut seen = HashSet::new();
+    let mut listeners = Vec::new();
+    let mut left_out = Vec::new();
+    for address in addresses {
+        if !seen.insert(address) {
+            continue;
+        }
+        match std::net::TcpListener::bind(address) {
+            Ok(listener) => listeners.push(listener),
+            Err(error) if cant_use(&error) => left_out.push((address, error)),
+            Err(error) => return Err(error).with_context(|| format!("binding {address}")),
+        }
+    }
+    if listeners.is_empty() && !left_out.is_empty() {
+        let (address, error) = left_out.remove(0);
+        return Err(error).with_context(|| format!("binding {address}"));
+    }
+    Ok((listeners, left_out))
+}
+
+/// Whether `error`, from binding an address, says this host can't use the
+/// address at all: it isn't one of the host's, as `::1` isn't with IPv6 turned
+/// off, or the host has no IPv6, as on a kernel booted without it.
+fn cant_use(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AddrNotAvailable
+        || error.raw_os_error() == Some(ADDRESS_FAMILY_NOT_SUPPORTED)
+}
+
+/// The error from binding an address of a family the host doesn't have.
+#[cfg(unix)]
+const ADDRESS_FAMILY_NOT_SUPPORTED: i32 = libc::EAFNOSUPPORT;
+/// The error from binding an address of a family the host doesn't have:
+/// Windows' `WSAEAFNOSUPPORT`.
+#[cfg(not(unix))]
+const ADDRESS_FAMILY_NOT_SUPPORTED: i32 = 10047;
 
 /// `de serve` on axum: the HDT files in `location`, with the query page, on
 /// `bind`. Returns the running server once it listens, having told systemd,
@@ -645,7 +705,49 @@ mod tests {
         let error = spawn(service(&dir), &bind, &ServerConfig::default())
             .err()
             .expect("bound an address that was taken");
-        assert!(error.to_string().contains("in use"), "{error:#}");
+        assert!(format!("{error:#}").contains("in use"), "{error:#}");
+        assert!(format!("{error:#}").contains(&bind), "{error:#}");
+    }
+
+    /// An address this host can't use is left out, as long as another one
+    /// binds, and each address binds once. 192.0.2.1, a documentation
+    /// address, is never one of a host's, as `::1` isn't with IPv6 turned off.
+    #[test]
+    fn an_address_the_host_cant_use_is_left_out() {
+        let unusable: SocketAddr = "192.0.2.1:0".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (listeners, left_out) = bind_usable([unusable, loopback, loopback]).unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].local_addr().unwrap().ip(), loopback.ip());
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].0, unusable);
+        assert_eq!(left_out[0].1.kind(), io::ErrorKind::AddrNotAvailable);
+
+        // With no other address, it's the error.
+        let error = bind_usable([unusable]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("binding 192.0.2.1:0"),
+            "{error:#}"
+        );
+    }
+
+    /// An address in use is an error, even when another one binds.
+    #[test]
+    fn an_address_in_use_is_an_error_beside_a_free_one() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let error = bind_usable([free, taken.local_addr().unwrap()]).unwrap_err();
+        assert!(format!("{error:#}").contains("in use"), "{error:#}");
+    }
+
+    #[test]
+    fn only_addresses_the_host_cant_use_are_left_out() {
+        assert!(cant_use(&io::ErrorKind::AddrNotAvailable.into()));
+        assert!(cant_use(&io::Error::from_raw_os_error(
+            ADDRESS_FAMILY_NOT_SUPPORTED
+        )));
+        assert!(!cant_use(&io::ErrorKind::AddrInUse.into()));
+        assert!(!cant_use(&io::ErrorKind::PermissionDenied.into()));
     }
 
     /// A write the client doesn't take fails after the timeout; one it takes
