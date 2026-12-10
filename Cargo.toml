@@ -55,10 +55,10 @@ hyper-util = { version = "0.1", optional = true, features = ["tokio", "service"]
 log = "0.4"
 oxiri = { version = "0.2", optional = true }
 oxrdf = "0.3"
-oxrdfio = "=0.2.7"
+oxrdfio = "=0.2.8"
 rayon = "1.11.0"
 sparesults = "0.3"
-spareval = { version = "=0.2.9", features = ["sep-0002", "sep-0006"] }
+spareval = { version = "=0.2.10", features = ["sep-0002", "sep-0006"] }
 spargebra = "0.4"
 reasonable = "0.5.0-a2"
 tempfile = {version = "3.27"}
@@ -105,15 +105,18 @@ server = [
 ]
 
 [patch.crates-io]
-# The exact `spareval` and `oxrdfio` pins in [dependencies] stop cargo from
-# swapping these oxigraph patches for stock crates.io crates (it only warns that
-# a patch "was not used in the crate graph"). Bump the pins with the rev, to the
-# versions in the fork's lib/spareval and lib/oxrdfio at that rev.
-spareval = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a5950fc4af10a2ea4e8927b47d01660bbfb49355" }
-sparopt = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a5950fc4af10a2ea4e8927b47d01660bbfb49355" }
-spargebra = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a5950fc4af10a2ea4e8927b47d01660bbfb49355" }
-sparesults = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a5950fc4af10a2ea4e8927b47d01660bbfb49355" }
-oxrdfxml = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a5950fc4af10a2ea4e8927b47d01660bbfb49355" }
+# Only the oxigraph crates the fork changes are patched; its sparesults and
+# oxrdfxml match the published crates. The exact `spareval` pin in
+# [dependencies] stops cargo from swapping these patches for stock crates.io
+# crates (it only warns that a patch "was not used in the crate graph"), and
+# spareval pins sparopt and spargebra exactly in turn. `oxrdfio` is pinned
+# exactly too: it pins `oxrdf` exactly, as the fork's crates do, and projects
+# that build on de copy its exact pins along with these patches. Bump both pins
+# with the rev, to the versions in the fork's lib/spareval and lib/oxrdfio at
+# that rev.
+spareval = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a3cca251c4070e6197e6fbb245c639f3baba1f7b" }
+sparopt = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a3cca251c4070e6197e6fbb245c639f3baba1f7b" }
+spargebra = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a3cca251c4070e6197e6fbb245c639f3baba1f7b" }
 reasonable = { git = "https://github.com/DeciSym/reasonable.git", rev = "2a6ee89d2e62474f5adbe80efab3a31452cba99d" }
 hdt = { git = "https://github.com/DeciSym/hdt.git", rev = "919c725fd5f0e42662f9e3824e3f96d86baa8bb4" }
 
