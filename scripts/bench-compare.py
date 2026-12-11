@@ -12,11 +12,14 @@ two with this script, and keeps the change's results as an artifact:
 
     scripts/bench-compare.py compare BASELINE CURRENT [--threshold PCT]
                                  [--fail-above PCT] [--base-commit SHA]
+                                 [--report FILE]
         Print a Markdown table comparing two sets of results, and append it to
-        the job summary when run in GitHub Actions. BASELINE and CURRENT are
-        criterion output directories: target/criterion, or a downloaded
-        artifact. Each reads the latest run (criterion's `new`) unless a
-        criterion baseline name follows a colon, so a local A/B looks like:
+        the job summary when run in GitHub Actions. --report also writes it to
+        FILE, which the workflow posts on the pull request. BASELINE and
+        CURRENT are criterion output directories: target/criterion, or a
+        downloaded artifact. Each reads the latest run (criterion's `new`)
+        unless a criterion baseline name follows a colon, so a local A/B looks
+        like:
 
             cargo bench --bench trainmarks -- --save-baseline main   # on main
             cargo bench --bench trainmarks -- --save-baseline mine   # on a branch
@@ -236,6 +239,9 @@ def compare(args):
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write(report)
+    if args.report:
+        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.report).write_text(report)
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     failed = 0
     for bench_id, base, cur, change in slower:
@@ -270,6 +276,7 @@ def main():
     cmp.add_argument("--base-commit", help="the commit the current run builds on; noted when the baseline isn't from it")
     cmp.add_argument("--report-only", metavar="REGEX",
                      help="compare and show benchmarks whose id matches, but never fail on them")
+    cmp.add_argument("--report", metavar="FILE", help="also write the Markdown table to FILE")
 
     args = parser.parse_args()
     if args.command == "record":

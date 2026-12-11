@@ -20,13 +20,15 @@ the change's heaptrack recordings as an artifact:
 
     scripts/bench-memory.py compare BASELINE CURRENT [--threshold PCT]
                                     [--fail-above PCT] [--base-commit SHA]
+                                    [--report FILE]
         Print a Markdown table comparing two runs' memory.json (a --out
         directory, or the file), and append it to the job summary when run in
-        GitHub Actions. Exits 1 when a workload's peak heap grew by more than
-        --fail-above percent, or when a sparql_http run fails one of its own
-        checks, which need no baseline: the server's peak heap must not grow
-        with the number of queries it has answered, nor with the size of a
-        result it streams.
+        GitHub Actions. --report also writes it to FILE, which the workflow
+        posts on the pull request. Exits 1 when a workload's peak heap grew by
+        more than --fail-above percent, or when a sparql_http run fails one of
+        its own checks, which need no baseline: the server's peak heap must not
+        grow with the number of queries it has answered, nor with the size of
+        a result it streams.
 
 A local A/B looks like:
 
@@ -528,6 +530,9 @@ def compare(args):
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write(report)
+    if args.report:
+        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.report).write_text(report)
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     for name, base, cur, heap_change, alloc_change, fails in grew:
         message = (f"{name}: peak heap {fmt_bytes(base['peak_heap'])} -> {fmt_bytes(cur['peak_heap'])} "
@@ -566,6 +571,7 @@ def main():
                             help="smallest change to mark, in percent (default: 5)")
     cmp_parser.add_argument("--fail-above", type=float, help="exit 1 when a peak heap grew by more than this percent")
     cmp_parser.add_argument("--base-commit", help="the commit the current run builds on")
+    cmp_parser.add_argument("--report", metavar="FILE", help="also write the Markdown table to FILE")
     args = parser.parse_args()
     return run(args) if args.command == "run" else compare(args)
 
