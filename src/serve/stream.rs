@@ -189,6 +189,11 @@ impl QueryStreamChunkWriter {
 }
 
 impl Write for QueryStreamChunkWriter {
+    // `write_all` calls this once per piece written, and json-event-parser
+    // writes JSON strings a character at a time. Without the hint, whether it
+    // is inlined depends on how rustc splits the crate into codegen units;
+    // when it wasn't, JSON results were about 15% slower.
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.buffer.extend_from_slice(buf);
         if self.buffer.len() >= QUERY_STREAM_CHUNK_SIZE {
