@@ -8,7 +8,10 @@ name: Benchmarks
 # run to run, and on 2026-11-02 four runs of identical code on four CPU models
 # spread 43% to 62% per benchmark, so comparing with a stored run from another
 # runner flagged most benchmarks every time. The comparison goes to the job
-# summary, and slower benchmarks are annotated.
+# summary, and slower benchmarks are annotated. On a pull request, the
+# `comment` job also posts every target's comparisons as one comment, which
+# later pushes edit. A pull request from a fork gets a read-only token, so it
+# has only the job summaries.
 #
 # Every run also uploads the change's criterion estimates as an artifact,
 # `bench-<target>`, kept 90 days from main and 14 from pull requests: a record,
@@ -253,7 +256,18 @@ jobs:
         run: |
           head/scripts/bench-compare.py compare "$CARGO_TARGET_DIR/criterion:base" "$CARGO_TARGET_DIR/criterion:head" \
             --base-commit "$BASE_SHA" --threshold "$BENCH_THRESHOLD" ${BENCH_FAIL_ABOVE:+--fail-above "$BENCH_FAIL_ABOVE"} \
-            ${BENCH_REPORT_ONLY:+--report-only "$BENCH_REPORT_ONLY"}
+            ${BENCH_REPORT_ONLY:+--report-only "$BENCH_REPORT_ONLY"} \
+            --report "$RUNNER_TEMP/report/${{ matrix.bench }}.benchmarks.md"
+      # For the comment job, even when the comparison failed this job.
+      - name: Keep the comparison for the pull request comment
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-${{ matrix.bench }}-benchmarks
+          path: ${{ runner.temp }}/report/
+          retention-days: 1
+          if-no-files-found: ignore
+          overwrite: true
 
   memory:
     name: ${{ matrix.bench }} memory
@@ -362,4 +376,86 @@ jobs:
       - name: Compare with the base
         run: |
           head/scripts/bench-memory.py compare "$RUNNER_TEMP/memory-base" "$RUNNER_TEMP/memory-head" \
-            --base-commit "$BASE_SHA" --threshold "$MEMORY_THRESHOLD" --fail-above "$MEMORY_FAIL_ABOVE"
+            --base-commit "$BASE_SHA" --threshold "$MEMORY_THRESHOLD" --fail-above "$MEMORY_FAIL_ABOVE" \
+            --report "$RUNNER_TEMP/report/${{ matrix.bench }}.memory.md"
+      # As in the bench job.
+      - name: Keep the comparison for the pull request comment
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-${{ matrix.bench }}-memory
+          path: ${{ runner.temp }}/report/
+          retention-days: 1
+          if-no-files-found: ignore
+          overwrite: true
+
+  # Posts every target's comparisons on the pull request as one comment, and
+  # edits that comment on later pushes instead of adding another. It runs when
+  # a benchmark job failed, since the tables show why, but not when a newer
+  # push cancelled the run.
+  comment:
+    name: post the results on the pull request
+    runs-on: ubuntu-latest
+    needs: [targets, bench, memory]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+      && needs.targets.outputs.any == 'true'
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      pull-requests: write
+    steps:
+      # A job that failed before comparing leaves no report; the comment says
+      # when there are none.
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: report-*
+          path: reports
+          merge-multiple: true
+      - name: Post or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FAILED: ${{ needs.bench.result == 'failure' || needs.memory.result == 'failure' }}
+        run: |
+          set -o pipefail
+          shopt -s nullglob
+          marker='<!-- bench.yml results -->'
+          reports=(reports/*.md)
+          {
+            echo "$marker"
+            echo '## Benchmarks'
+            echo
+            echo "For head commit \`${HEAD_SHA:0:7}\`, from [run $GITHUB_RUN_ID]($RUN_URL)."
+            if [ "$FAILED" = true ]; then
+              echo
+              echo 'A benchmark job failed; the run has the details.'
+            fi
+            if [ ${#reports[@]} -eq 0 ]; then
+              echo
+              echo 'No comparisons: no job got as far as comparing.'
+            fi
+            # Each report starts with its own heading; here, one names the job.
+            for report in "${reports[@]}"; do
+              name=$(basename "$report" .md)
+              echo
+              echo "### ${name/./ }"
+              tail -n +2 "$report"
+            done
+          } > comment.md
+          # GitHub refuses comments over 65,536 characters.
+          if [ "$(wc -c < comment.md)" -gt 65000 ]; then
+            printf '%s\n## Benchmarks\n\nFor head commit `%s`: too long for a comment; see the summary of [run %s](%s).\n' \
+              "$marker" "${HEAD_SHA:0:7}" "$GITHUB_RUN_ID" "$RUN_URL" > comment.md
+          fi
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" |
+            jq -rs --arg marker "$marker" \
+              'map(.[]) | map(select(.user.login == "github-actions[bot]" and ((.body // "") | startswith($marker))))
+               | first | .id // empty')
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md --silent
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@comment.md --silent
+          fi
