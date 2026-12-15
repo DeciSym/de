@@ -3,16 +3,18 @@
 //! This module centralizes graph-identifier handling for HDT-backed datasets:
 //! - Canonicalize all file paths before use.
 //! - Prefer embedded HDT graph IRI metadata when present.
-//! - Otherwise derive a deterministic `file://` graph IRI from the file path.
+//! - Otherwise derive a deterministic `file://` graph IRI from the file path,
+//!   percent-encoding what an IRI can't hold: see [`file_url_to_iri`].
 //! - Enforce that one graph IRI maps to exactly one canonical file path.
 
 use crate::hdt_meta;
 use oxrdf::NamedNode;
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     path::{Path, PathBuf},
 };
-use url::Url;
+use url::{Position, Url};
 
 /// Validated graph IRI wrapper.
 ///
@@ -39,7 +41,7 @@ impl GraphIri {
         let uri = Url::from_file_path(&absolute).map_err(|()| {
             anyhow::anyhow!("Failed to convert path {} to file URI", absolute.display())
         })?;
-        Self::parse(uri.as_str(), "invalid file graph IRI")
+        Self::parse(&file_url_to_iri(&uri), "invalid file graph IRI")
     }
 
     /// Resolves graph IRI from HDT metadata when available, else from path.
@@ -86,6 +88,31 @@ impl ResolvedGraphPath {
     pub(crate) fn into_parts(self) -> (String, PathBuf) {
         (self.graph_iri.into_string(), self.canonical_path)
     }
+}
+
+/// The IRI of a file or directory, from the URL `Url::from_file_path` or
+/// `Url::from_directory_path` gave it.
+///
+/// `Url` follows the WHATWG URL standard, which leaves `[`, `]` and `|` in a
+/// path as they are, and RFC 3987 allows none of them there: the URL of a file
+/// such as `a[1].hdt` isn't an IRI. This percent-encodes each byte of the path
+/// that an IRI's path can't hold, and keeps the rest as `Url` wrote it, so a
+/// URL that is an IRI already comes back unchanged.
+pub(crate) fn file_url_to_iri(url: &Url) -> String {
+    let mut iri = String::with_capacity(url.as_str().len());
+    iri.push_str(&url[..Position::BeforePath]);
+    for byte in url.path().bytes() {
+        // The ASCII of RFC 3987's ipchar (`Url` percent-encodes the rest),
+        // '/' between segments, and '%', which starts the escapes `Url` wrote.
+        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/%".contains(&byte) {
+            iri.push(char::from(byte));
+        } else {
+            // Writing to a String can't fail.
+            let _ = write!(iri, "%{byte:02X}");
+        }
+    }
+    iri.push_str(&url[Position::AfterPath..]);
+    iri
 }
 
 /// Returns an absolute path, preserving already-absolute inputs.
@@ -166,4 +193,46 @@ pub(crate) fn insert_graph_mapping(
     }
     file_paths.insert(graph_name, canonical_path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Url` leaves `[`, `]` and `|` in a path, and an IRI can't hold them.
+    #[test]
+    fn brackets_and_pipes_are_percent_encoded() -> anyhow::Result<()> {
+        let path = std::env::current_dir()?.join("a[1]|b.hdt");
+        let iri = file_graph_uri_for_path(&path)?;
+        assert!(iri.ends_with("/a%5B1%5D%7Cb.hdt"), "{iri}");
+        Ok(())
+    }
+
+    /// Every file name gives a graph IRI, which names that file. Where the
+    /// file's URL is an IRI already, it's the URL, so no graph that had an IRI
+    /// is renamed.
+    #[cfg(unix)]
+    #[test]
+    fn every_file_name_has_a_graph_iri() -> anyhow::Result<()> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = std::env::current_dir()?;
+        // Each byte a file name can hold, which is any but NUL and '/'; from
+        // 0x80, not as UTF-8.
+        for byte in (1..=u8::MAX).filter(|&byte| byte != b'/') {
+            let path = dir.join(OsStr::from_bytes(&[b'a', byte, b'.', b'h', b'd', b't']));
+            let iri = file_graph_uri_for_path(&path)?;
+            assert_eq!(
+                Url::parse(&iri)?.to_file_path().ok().as_ref(),
+                Some(&path),
+                "byte {byte:#04x}: {iri}"
+            );
+            let url = Url::from_file_path(&path)
+                .map_err(|()| anyhow::anyhow!("no URL for byte {byte:#04x}"))?;
+            if NamedNode::new(url.as_str()).is_ok() {
+                assert_eq!(iri, url.as_str(), "byte {byte:#04x}");
+            }
+        }
+        Ok(())
+    }
 }

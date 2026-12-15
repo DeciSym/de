@@ -1147,6 +1147,33 @@ mod tests {
         Ok(())
     }
 
+    /// A file whose name an IRI can't hold as it is, such as `a[1].hdt`, is
+    /// served under its percent-encoded IRI, which a query returns. Its IRI
+    /// used to be invalid, which failed the sync of its whole directory.
+    #[test]
+    #[cfg(feature = "server")]
+    fn test_sync_serves_a_file_named_with_brackets() -> anyhow::Result<()> {
+        let work_dir = utf8_tempdir()?;
+        let path = hdt_from_ntriples(work_dir.path(), "a[1]", FILE_A)?;
+        let store = AggregateHdt::empty();
+        assert_eq!(store.sync(work_dir.path())?, (1, 0));
+
+        let snapshot = store
+            .get_snapshot(None)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let graph = graph_uri_for_path(&path)?;
+        assert!(graph.ends_with("/a%5B1%5D.hdt"), "{graph}");
+        assert_eq!(
+            select_values(
+                &snapshot,
+                "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }",
+                "g"
+            )?,
+            [format!("<{graph}>")]
+        );
+        Ok(())
+    }
+
     #[test]
     #[cfg(feature = "server")]
     fn test_sync_with_relative_location_is_stable_and_canonical() -> anyhow::Result<()> {

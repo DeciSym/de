@@ -157,7 +157,7 @@ impl OxRdfConvert {
                 .canonicalize()
                 .ok()
                 .and_then(|path| Url::from_file_path(path).ok())
-                .map(|url| url.to_string());
+                .map(|url| crate::graph_iri::file_url_to_iri(&url));
             // TODO oxrdfio does offer split_file_for_parallel_parsing() which greatly improves performance, but only available for NT or NQ formats
             let quads = if let Some(base_iri) = base_iri {
                 match RdfParser::from_format(rdf_format).with_base_iri(&base_iri) {
@@ -245,6 +245,29 @@ mod tests {
         assert!(
             output_data.contains("file:///"),
             "expected output triples to resolve against a file:/// base IRI"
+        );
+        Ok(())
+    }
+
+    /// `[` and `]` can't be in an IRI as they are, so the file's base IRI
+    /// holds them percent-encoded.
+    #[test]
+    fn convert_to_nt_handles_relative_iris_in_paths_with_brackets() -> anyhow::Result<()> {
+        let temp_dir = Builder::new().prefix("rdf2nt [1]").tempdir()?;
+        let input_path = temp_dir.path().join("input[2].ttl");
+        fs::write(&input_path, "<#s> <#p> <#o> .\n")?;
+
+        let output = Builder::new().suffix(".nt").tempfile()?;
+        let result = OxRdfConvert {}.convert_to_nt(
+            vec![input_path.to_string_lossy().to_string()],
+            output.as_file(),
+        )?;
+
+        assert_eq!(result.converted, 1);
+        let output_data = fs::read_to_string(output.path())?;
+        assert!(
+            output_data.contains("%5B1%5D") && output_data.contains("/input%5B2%5D.ttl#s>"),
+            "expected the triples to resolve against the file's IRI: {output_data}"
         );
         Ok(())
     }
