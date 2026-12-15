@@ -531,7 +531,7 @@ pub fn query_base_iri(query_path: &Path) -> Option<String> {
     let parent = canonical.parent()?;
     Url::from_directory_path(parent)
         .ok()
-        .map(|url| url.to_string())
+        .map(|url| crate::graph_iri::file_url_to_iri(&url))
 }
 
 fn build_dataset_execution_key(
@@ -1520,6 +1520,47 @@ mod tests {
         let resolved = file_uri_to_local_path(&uri)
             .ok_or_else(|| anyhow::anyhow!("file URI should resolve to local path"))?;
         assert_eq!(resolved, path_with_space);
+        Ok(())
+    }
+
+    /// A query in a directory whose name an IRI can't hold as it is, such as
+    /// `q[1]`, has a base IRI all the same, and its relative IRIs name the
+    /// files beside it.
+    #[tokio::test]
+    async fn test_query_in_a_directory_named_with_brackets() -> anyhow::Result<()> {
+        let _tmpdir_lock = lock_tmpdir_async().await;
+        let work_dir = tempdir()?;
+        let dir = work_dir.path().join("q[1]");
+        fs::create_dir(&dir)?;
+        fs::write(
+            dir.join("dataset.nt"),
+            "<http://ex/s> <http://ex/p> <http://ex/o> .\n",
+        )?;
+        let query_path = dir.join("query.rq");
+        fs::write(
+            &query_path,
+            "SELECT ?o FROM <dataset.nt> WHERE { ?s ?p ?o }",
+        )?;
+
+        let mut output = Vec::new();
+        {
+            let mut writer = BufWriter::new(&mut output);
+            do_query(
+                &[],
+                &[query_path.to_string_lossy().to_string()],
+                EntailmentMode::Off,
+                &DeOutput::CSV,
+                &mut writer,
+            )
+            .await?;
+        }
+
+        let rendered = String::from_utf8(output)?;
+        let lines = rendered
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .collect::<Vec<_>>();
+        assert_eq!(lines, ["o", "http://ex/o"]);
         Ok(())
     }
 }
