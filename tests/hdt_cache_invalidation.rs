@@ -4,11 +4,11 @@
 //! Cache-sidecar invalidation coverage for HDT (re-)creation.
 //!
 //! `de::create::write_hdt_to_path` deletes every `<name>.index.*` sidecar
-//! before truncating and rewriting the HDT it is about to replace. Without
-//! that, a re-created HDT can be served through an index built for the
-//! previous contents: the `hdt` crate's own staleness check is size + mtime
-//! based, so a rewrite landing on the same size within the filesystem's mtime
-//! granularity still looks valid to it.
+//! before truncating and rewriting the HDT it is about to replace, so that the
+//! next load builds a fresh index instead of finding one built for the
+//! previous contents. The `hdt` crate also checks each sidecar against its HDT
+//! file and rebuilds one that doesn't match, so this deletion is a second line
+//! of defense.
 //!
 //! These tests pin both halves of the contract — the sidecars are gone
 //! immediately after a re-create, and a query that follows sees the new data —

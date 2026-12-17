@@ -1,10 +1,11 @@
 use crate::graph_iri::{insert_graph_mapping, resolve_hdt_graph_path, resolve_named_graph_path};
 use crate::hdt_any::HdtAny;
+use oxrdf::vocab::xsd;
 use sparesults::{QueryResultsFormat, QueryResultsSerializer};
 use spareval::{
     CancellationToken, InternalQuad, QueryEvaluationError, QueryEvaluator, QueryableDataset,
 };
-use spargebra::term::{BlankNode, NamedNode, Term};
+use spargebra::term::{BlankNode, Literal, NamedNode, Term};
 use spargebra::{Query, SparqlParser};
 use std::{
     collections::{HashMap, HashSet},
@@ -324,13 +325,7 @@ pub fn hdt_bgp_str_to_term(s: &str) -> Result<Term, Error> {
     match s.chars().next() {
         None => Err(Error::new(ErrorKind::InvalidData, "empty input")),
         // Double-quote delimiters are used around the string.
-        Some('"') => match Term::from_str(s) {
-            Ok(s) => Ok(s),
-            Err(e) => Err(Error::new(
-                ErrorKind::InvalidData,
-                format!("literal parse error {e} for {s}"),
-            )),
-        },
+        Some('"') => hdt_str_to_literal(s).map(Term::from),
         // Underscore prefix indicating a Blank Node.
         Some('_') => match BlankNode::from_str(s) {
             Ok(n) => Ok(n.into()),
@@ -354,12 +349,50 @@ pub fn hdt_bgp_str_to_term(s: &str) -> Result<Term, Error> {
     }
 }
 
-/// Convert triple string formats from `OxRDF` to HDT.
+/// Parses a literal the way an HDT dictionary holds it: its value between
+/// double quotes, unescaped, then `@` and a language tag, `^^` and a datatype
+/// IRI in angle brackets, or nothing for an `xsd:string`. The closing quote is
+/// the last one in `s`, since neither a language tag nor an IRI holds one.
+fn hdt_str_to_literal(s: &str) -> Result<Literal, Error> {
+    let invalid = |reason: &str| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("literal parse error {reason} for {s}"),
+        )
+    };
+    let Some((value, suffix)) = s.strip_prefix('"').and_then(|rest| rest.rsplit_once('"')) else {
+        return Err(invalid("no closing quote"));
+    };
+    if suffix.is_empty() {
+        Ok(Literal::new_simple_literal(value))
+    } else if let Some(language) = suffix.strip_prefix('@') {
+        Literal::new_language_tagged_literal(value, language).map_err(|e| invalid(&e.to_string()))
+    } else if let Some(datatype) = suffix.strip_prefix("^^<").and_then(|d| d.strip_suffix('>')) {
+        let datatype = NamedNode::new(datatype).map_err(|e| invalid(&e.to_string()))?;
+        Ok(Literal::new_typed_literal(value, datatype))
+    } else {
+        Err(invalid(&format!(
+            "unexpected {suffix:?} after the closing quote"
+        )))
+    }
+}
+
+/// Writes `term` the way an HDT dictionary holds it, and the way
+/// `hdt::Hdt::read_nt` writes it: an IRI without angle brackets, a blank node
+/// as `_:id`, and a literal as its value between double quotes, unescaped,
+/// then its language tag or, unless it is an `xsd:string`, its datatype.
 #[must_use]
 pub fn term_to_hdt_bgp_str(term: Term) -> String {
     match term {
         Term::NamedNode(named_node) => named_node.into_string(),
-        Term::Literal(literal) => literal.to_string(),
+        Term::Literal(literal) => {
+            let value = literal.value();
+            match literal.language() {
+                Some(language) => format!("\"{value}\"@{language}"),
+                None if literal.datatype() == xsd::STRING => format!("\"{value}\""),
+                None => format!("\"{value}\"^^<{}>", literal.datatype().as_str()),
+            }
+        }
         Term::BlankNode(s) => s.to_string(),
     }
 }
@@ -1594,6 +1627,74 @@ _:x <http://ex/label> "blank" .
             )?,
             ["<http://ex/carol>"]
         );
+        Ok(())
+    }
+
+    /// Literals go into and come out of an HDT dictionary unescaped, the way
+    /// `hdt::Hdt::read_nt` stores them, so a value holding a quote, a
+    /// backslash or a line break is held as it is.
+    #[test]
+    fn literals_convert_to_and_from_unescaped_hdt_strings() {
+        use super::{hdt_bgp_str_to_term, term_to_hdt_bgp_str};
+        use oxrdf::vocab::xsd;
+        use spargebra::term::{Literal, Term};
+
+        let cases = [
+            (Literal::new_simple_literal("plain"), "\"plain\""),
+            (
+                Literal::new_simple_literal("say \"hi\" \\ \n\t"),
+                "\"say \"hi\" \\ \n\t\"",
+            ),
+            (
+                Literal::new_language_tagged_literal("x\ny", "en").unwrap(),
+                "\"x\ny\"@en",
+            ),
+            (
+                Literal::new_typed_literal("1", xsd::INTEGER),
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            ),
+            (
+                Literal::new_simple_literal("ends in \"@en"),
+                "\"ends in \"@en\"",
+            ),
+        ];
+        for (literal, hdt_str) in cases {
+            assert_eq!(term_to_hdt_bgp_str(literal.clone().into()), hdt_str);
+            assert_eq!(hdt_bgp_str_to_term(hdt_str).unwrap(), Term::from(literal));
+        }
+        assert!(hdt_bgp_str_to_term("\"no closing quote").is_err());
+        assert!(hdt_bgp_str_to_term("\"value\" trailing").is_err());
+    }
+
+    /// A lookup of a literal finds what `hdt::Hdt::read_nt` stored for it, and
+    /// what it stored reads back as the same literal.
+    #[test]
+    fn literals_read_from_n_triples_are_found() -> anyhow::Result<()> {
+        use super::{hdt_bgp_str_to_term, term_to_hdt_bgp_str};
+
+        let nt = concat!(
+            "<http://example.org/s> <http://example.org/p> \"tab\\t, quote \\\" and backslash \\\\\" .\n",
+            "<http://example.org/s> <http://example.org/p> \"line\\nbreak\"@en .\n",
+            "<http://example.org/s> <http://example.org/p> \"caf\\u00E9\"^^<http://example.org/dt> .\n",
+        );
+        let dir = tempfile::tempdir()?;
+        let nt_path = dir.path().join("escapes.nt");
+        std::fs::write(&nt_path, nt)?;
+        let hdt = hdt::Hdt::read_nt(&nt_path)?;
+        let objects = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::NTriples)
+            .for_reader(nt.as_bytes())
+            .map(|quad| quad.map(|quad| quad.object))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(objects.len(), 3);
+        for object in objects {
+            let hdt_str = term_to_hdt_bgp_str(object.clone());
+            assert_ne!(
+                0,
+                hdt.dict.string_to_id(&hdt_str, hdt::IdKind::Object),
+                "{hdt_str:?} is not in the dictionary"
+            );
+            assert_eq!(hdt_bgp_str_to_term(&hdt_str)?, object);
+        }
         Ok(())
     }
 }

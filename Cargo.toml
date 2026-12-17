@@ -118,5 +118,5 @@ spareval = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a3cca251c40
 sparopt = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a3cca251c4070e6197e6fbb245c639f3baba1f7b" }
 spargebra = { git = "https://github.com/DeciSym/oxigraph.git", rev = "a3cca251c4070e6197e6fbb245c639f3baba1f7b" }
 reasonable = { git = "https://github.com/DeciSym/reasonable.git", rev = "2a6ee89d2e62474f5adbe80efab3a31452cba99d" }
-hdt = { git = "https://github.com/DeciSym/hdt.git", rev = "919c725fd5f0e42662f9e3824e3f96d86baa8bb4" }
+hdt = { git = "https://github.com/DeciSym/hdt.git", rev = "0e7f293ddf627a7c1c6eb5d82e2fc9c96826a534" }
 
