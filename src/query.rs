@@ -2,6 +2,7 @@
 // Licensed under the BSD 3-Clause License (see LICENSE file in the project root).
 
 use crate::create;
+use crate::hdt_any::HdtAny;
 use crate::rdf2nt::OxRdfConvert;
 use crate::sparql;
 use log::{debug, error, warn};
@@ -945,7 +946,7 @@ pub fn materialize_entailment_closure_nt(
     };
 
     for path in hdt_paths {
-        let hdt = hdt::HdtAny::open_with_threshold(Path::new(path), None)
+        let hdt = HdtAny::open_with_threshold(Path::new(path), None)
             .map_err(|e| anyhow::anyhow!("failed to read HDT {path}: {e}"))?;
         for [s, p, o] in hdt.triples_all() {
             buf.push(hdt_raw_triple_to_oxrdf(&s, &p, &o)?);

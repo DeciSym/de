@@ -1,4 +1,5 @@
 use crate::graph_iri::{insert_graph_mapping, resolve_hdt_graph_path, resolve_named_graph_path};
+use crate::hdt_any::HdtAny;
 use sparesults::{QueryResultsFormat, QueryResultsSerializer};
 use spareval::{
     CancellationToken, InternalQuad, QueryEvaluationError, QueryEvaluator, QueryableDataset,
@@ -53,8 +54,8 @@ pub struct AggregateHdt {
 pub struct AggregateHdtSnapshot {
     // Map graph names (URIs) to HDT instances. Each value can be either the
     // hybrid (mmap+cache) or fully in-memory backend; HdtAny picks the right
-    // one per file (see hdt::HdtAny::open).
-    pub hdts: HashMap<String, hdt::HdtAny>,
+    // one per file (see HdtAny::open_with_threshold).
+    pub hdts: HashMap<String, HdtAny>,
     // Optional explicit default graph membership. If None, all loaded graphs are used as default.
     pub default_graphs: Option<HashSet<String>>,
     // Optional explicit named graph membership. If None, all loaded graphs are named.
@@ -167,20 +168,18 @@ impl AggregateHdt {
             .collect();
         drop(file_paths_guard);
 
-        // Load filtered HDTs in parallel. HdtAny::open prefers the hybrid
-        // (mmap+cache) backend but falls back to in-memory for files where
-        // the hybrid cache cannot be built (e.g. zero-triple HDTs that the
-        // wavelet-tree library refuses to index).
-        let hdts: HashMap<String, hdt::HdtAny> = paths_vec
+        // Load filtered HDTs in parallel. HdtAny::open_with_threshold prefers
+        // the hybrid (mmap+cache) backend but falls back to in-memory for
+        // files where the hybrid cache cannot be built or used (e.g.
+        // zero-triple HDTs that the wavelet-tree library refuses to index).
+        let hdts: HashMap<String, HdtAny> = paths_vec
             .par_iter()
-            .map(
-                |(graph_name, path)| -> anyhow::Result<(String, hdt::HdtAny)> {
-                    let hdt = hdt::HdtAny::open_with_threshold(path, None).map_err(|e| {
-                        anyhow::anyhow!("Failed to load HDT from {}: {e}", path.display())
-                    })?;
-                    Ok((graph_name.clone(), hdt))
-                },
-            )
+            .map(|(graph_name, path)| -> anyhow::Result<(String, HdtAny)> {
+                let hdt = HdtAny::open_with_threshold(path, None).map_err(|e| {
+                    anyhow::anyhow!("Failed to load HDT from {}: {e}", path.display())
+                })?;
+                Ok((graph_name.clone(), hdt))
+            })
             .collect::<anyhow::Result<Vec<_>>>()?
             .into_iter()
             .collect();
@@ -374,7 +373,7 @@ pub fn term_to_hdt_bgp_str(term: Term) -> String {
 /// in each such graph, rather than remembering what it returned, so memory
 /// stays flat however many triples match.
 struct StreamingInternalQuadIter<'a> {
-    graphs: Vec<(&'a String, &'a hdt::HdtAny)>,
+    graphs: Vec<(&'a String, &'a HdtAny)>,
     subject: Option<Arc<str>>,
     predicate: Option<Arc<str>>,
     object: Option<Arc<str>>,
@@ -395,7 +394,7 @@ struct GraphTriples<'a> {
 
 /// A graph, with the constants of the pattern resolved against its dictionary.
 struct ReadGraph<'a> {
-    hdt: &'a hdt::HdtAny,
+    hdt: &'a HdtAny,
     // The dictionary IDs of the constants, by position: 0 where the pattern has
     // a variable.
     ids: [usize; 3],
@@ -406,7 +405,7 @@ struct ReadGraph<'a> {
 }
 
 impl<'a> ReadGraph<'a> {
-    fn new(hdt: &'a hdt::HdtAny, ids: [usize; 3]) -> Self {
+    fn new(hdt: &'a HdtAny, ids: [usize; 3]) -> Self {
         Self {
             hdt,
             ids,
@@ -460,11 +459,11 @@ fn held_by_any(graphs: &mut [ReadGraph<'_>], triple: &StringTriple) -> bool {
 }
 
 /// Whether `hdt` holds the triple with these dictionary IDs.
-fn contains_triple_ids(hdt: &hdt::HdtAny, ids: [usize; 3]) -> bool {
+fn contains_triple_ids(hdt: &HdtAny, ids: [usize; 3]) -> bool {
     use hdt::triples::SubjectIter;
     match hdt {
-        hdt::HdtAny::Hybrid(h) => SubjectIter::with_pattern(&h.triples, ids).next().is_some(),
-        hdt::HdtAny::InMemory(h) => SubjectIter::with_pattern(&h.triples, ids).next().is_some(),
+        HdtAny::Hybrid(h) => SubjectIter::with_pattern(&h.triples, ids).next().is_some(),
+        HdtAny::InMemory(h) => SubjectIter::with_pattern(&h.triples, ids).next().is_some(),
     }
 }
 
@@ -476,7 +475,7 @@ type ResolvedPattern = [Option<(Arc<str>, usize)>; 3];
 /// Resolves the constants of a pattern against the dictionary of `hdt`.
 /// Returns `None` if one of them is not in it, in its position: then no triple
 /// of `hdt` matches.
-fn resolve_pattern(hdt: &hdt::HdtAny, terms: [Option<Arc<str>>; 3]) -> Option<ResolvedPattern> {
+fn resolve_pattern(hdt: &HdtAny, terms: [Option<Arc<str>>; 3]) -> Option<ResolvedPattern> {
     let mut pattern: ResolvedPattern = [None, None, None];
     for ((term, kind), resolved) in terms.into_iter().zip(hdt::IdKind::KINDS).zip(&mut pattern) {
         if let Some(term) = term {
@@ -528,12 +527,12 @@ fn unscoped_pattern_term(term: &Arc<str>, graph_name: &Arc<str>) -> Option<Arc<s
 // variant that takes resolved IDs, which would also pick up its `TripleCache`
 // for repeated id->string lookups.
 fn indexed_triples_with_pattern(
-    hdt: &hdt::HdtAny,
+    hdt: &HdtAny,
     pattern: ResolvedPattern,
 ) -> Box<dyn Iterator<Item = StringTriple> + '_> {
     match hdt {
-        hdt::HdtAny::Hybrid(h) => indexed_triples_with_pattern_generic(h, pattern),
-        hdt::HdtAny::InMemory(h) => indexed_triples_with_pattern_generic(h, pattern),
+        HdtAny::Hybrid(h) => indexed_triples_with_pattern_generic(h, pattern),
+        HdtAny::InMemory(h) => indexed_triples_with_pattern_generic(h, pattern),
     }
 }
 
@@ -620,7 +619,7 @@ impl<'a> StreamingInternalQuadIter<'a> {
     /// Reads `graphs` in the order given. With `emit_default_graph`, they make
     /// up the default graph; otherwise each quad names the graph it is from.
     fn new(
-        graphs: Vec<(&'a String, &'a hdt::HdtAny)>,
+        graphs: Vec<(&'a String, &'a HdtAny)>,
         [subject, predicate, object]: [Option<Arc<str>>; 3],
         emit_default_graph: bool,
     ) -> Self {
@@ -734,7 +733,7 @@ impl<'a> QueryableDataset<'a> for &'a AggregateHdtSnapshot {
         // Note: get_snapshot() already filtered graphs at load time,
         // so self.hdts contains only the required graphs. This filter
         // handles additional runtime graph name matching from the query.
-        let graphs_to_query: Vec<(&String, &hdt::HdtAny)> = self
+        let graphs_to_query: Vec<(&String, &HdtAny)> = self
             .hdts
             .iter()
             .filter(|(g, _h)| {
@@ -959,8 +958,9 @@ mod tests {
     use super::*;
     #[cfg(not(feature = "server"))]
     use super::{
-        AggregateHdt, AggregateHdtSnapshot, QueryEvaluationError, StreamingInternalQuadIter,
-        quads_for_pattern_strings, query, scoped_blank_node, unscoped_pattern_term,
+        AggregateHdt, AggregateHdtSnapshot, HdtAny, QueryEvaluationError,
+        StreamingInternalQuadIter, quads_for_pattern_strings, query, scoped_blank_node,
+        unscoped_pattern_term,
     };
     #[cfg(feature = "server")]
     use spareval::QueryableDataset;
@@ -1461,7 +1461,7 @@ _:x <http://ex/label> "blank" .
     /// checked that no two triples have the same one: each file's `_:x` is in
     /// one triple, so two would mean the files' blank nodes were merged.
     fn default_graph_matches(
-        graphs: &[(&String, &hdt::HdtAny)],
+        graphs: &[(&String, &HdtAny)],
         pattern: [Option<&str>; 3],
     ) -> anyhow::Result<Vec<[String; 3]>> {
         let mut blank_nodes = HashSet::new();
@@ -1519,8 +1519,8 @@ _:x <http://ex/label> "blank" .
         // A threshold of 0 opens the hybrid backend, and usize::MAX the
         // in-memory one.
         for (threshold_a, threshold_b) in [(0, 0), (usize::MAX, usize::MAX), (0, usize::MAX)] {
-            let hdt_a = hdt::HdtAny::open_with_threshold(&a, Some(threshold_a))?;
-            let hdt_b = hdt::HdtAny::open_with_threshold(&b, Some(threshold_b))?;
+            let hdt_a = HdtAny::open_with_threshold(&a, Some(threshold_a))?;
+            let hdt_b = HdtAny::open_with_threshold(&b, Some(threshold_b))?;
             assert_eq!(
                 (hdt_a.is_hybrid(), hdt_b.is_hybrid()),
                 (threshold_a == 0, threshold_b == 0)

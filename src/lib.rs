@@ -8,6 +8,7 @@ use std::path::Path;
 pub mod create;
 pub mod enrich;
 mod graph_iri;
+pub mod hdt_any;
 pub mod hdt_meta;
 pub mod query;
 pub mod rdf2nt;

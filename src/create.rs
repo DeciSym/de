@@ -4,6 +4,7 @@
 use crate::enrich::{
     EnrichError, EnrichResult, EnricherSet, RunResult, RunStatus, Stage, StageKind,
 };
+use crate::hdt_any::HdtAny;
 use crate::hdt_meta;
 use crate::rdf2nt::ConvertResult;
 use crate::rdf2nt::OxRdfConvert;
@@ -193,8 +194,8 @@ fn read_nt_hdt_safe(path: &Path) -> anyhow::Result<hdt::Hdt> {
 /// removed before write (handled inside [`write_hdt_to_path`]).
 ///
 /// When `prewarm` is true, the resulting HDT is immediately opened
-/// through [`hdt::HdtAny::open_with_threshold`] — the same dispatch the
-/// query path uses — so the wavelet-tree cache (`<dest>.index.v1-1`)
+/// through [`HdtAny::open_with_threshold`] — the same dispatch the
+/// query path uses — so the wavelet-tree cache (`<dest>.index.v5-rust-cache`)
 /// gets built at conversion time rather than at the first query. Leave
 /// it `false` when the next consumer is `AggregateHdt::new`/`get_snapshot`,
 /// which already opens via the same dispatch and would just rebuild the
@@ -228,7 +229,7 @@ pub fn nt_file_to_hdt(nt: &Path, dest: &Path, prewarm: bool) -> anyhow::Result<(
     write_hdt_to_path(&hdt, dest)?;
 
     if prewarm {
-        hdt::HdtAny::open_with_threshold(dest, None).map_err(|e| {
+        HdtAny::open_with_threshold(dest, None).map_err(|e| {
             anyhow::anyhow!("failed to pre-warm HDT cache for {}: {e}", dest.display())
         })?;
     }
