@@ -1,0 +1,233 @@
+diff --git a/src/hdt.rs b/src/hdt.rs
+index f7fa95d..ac6dc12 100644
+--- a/src/hdt.rs
++++ b/src/hdt.rs
+@@ -648,21 +648,19 @@ impl Hdt {
+         // bytes just mapped. Scanning the mapping, rather than the file,
+         // costs no system calls.
+         let layout = HdtLayout::scan(&mut std::io::Cursor::new(&hdt_mmap[..]))?;
+-        let (cache, cache_file) = HybridCache::load_or_create(hdt_path, &layout)?;
++        // The cache comes with the map of the cache file it was decoded from,
++        // which holds that cache even if the file has been replaced on disk
++        // since. Every accessor that views the cache file shares this single
++        // Arc<Mmap>: the three rank indices, the op-index bitmap, and the
++        // op-index sequence.
++        let (cache, cache_mmap) = HybridCache::load_or_create(hdt_path, &layout)?;
+         // A cache built just now was built from the file at `hdt_path`, which
+         // may have been replaced since it was mapped, so check it here too.
+         cache.check(&layout)?;
+         let op_index_bitmap_offset = cache.op_index_bitmap_offset;
+-
+-        // Mmap the cache file once, through the handle the cache was read
+-        // from, so the mapping holds that cache even if it has been replaced
+-        // on disk since. Every accessor that views the cache file shares this
+-        // single Arc<Mmap>: the three rank indices, the op-index bitmap, and
+-        // the op-index sequence. Errors from here on that involve the cache
+-        // file are cache errors, as the documentation of this function
+-        // promises, so that callers can load the HDT file without it.
+-        let cache_mmap: Arc<memmap2::Mmap> =
+-            Arc::new(unsafe { memmap2::Mmap::map(&cache_file) }.map_err(HybridCacheError::Io)?);
++        // Errors from here on that involve the cache file are cache errors,
++        // as the documentation of this function promises, so that callers
++        // can load the HDT file without it.
+ 
+         // Read header by walking a Cursor over the start of the HDT mmap.
+         // We never need to seek the file again — every other section is
+diff --git a/src/triples/hybrid_cache.rs b/src/triples/hybrid_cache.rs
+index 2bf57c3..c0c03ac 100644
+--- a/src/triples/hybrid_cache.rs
++++ b/src/triples/hybrid_cache.rs
+@@ -59,6 +59,7 @@ use fs2::FileExt;
+ use log::debug;
+ use log::info;
+ use log::warn;
++use memmap2::Mmap;
+ use qwt::mem_dbg::{MemSize, SizeFlags};
+ use std::collections::hash_map::DefaultHasher;
+ use std::fmt;
+@@ -66,6 +67,7 @@ use std::fs::{File, OpenOptions};
+ use std::hash::{Hash, Hasher};
+ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
+ use std::path::{Path, PathBuf};
++use std::sync::Arc;
+ 
+ pub const CACHE_EXT: &str = "index.v5-rust-cache";
+ const CACHE_FORMAT: &str = "<http://purl.org/HDT/hdt#cacheV5>";
+@@ -457,11 +459,19 @@ fn stale(what: &str, cached: impl fmt::Display, actual: impl fmt::Display) -> Hy
+ 
+ /// What [`HybridCache::open_checked`] found.
+ enum Checked {
+-    /// A cache that matches its HDT file, fingerprint included, and the file it was read from.
+-    Verified(Box<HybridCache>, File),
+-    /// A cache written before fingerprints were added, whose control information matches the HDT
+-    /// file. It has not been read in full, so its offsets are still unchecked.
+-    NoFingerprint(File),
++    /// A cache that matches its HDT file, fingerprint included, and the map it was decoded from.
++    Verified(Box<HybridCache>, Arc<Mmap>),
++    /// A map of a cache written before fingerprints were added, whose control information matches
++    /// the HDT file. It has not been decoded in full, so its offsets are still unchecked.
++    NoFingerprint(Arc<Mmap>),
++}
++
++/// Maps `file`. Like every map of an HDT or cache file in this crate, this
++/// relies on the file not changing while it is mapped: hdt replaces a cache
++/// file by renaming a new one over it, never by writing into it.
++fn map_file(file: &File) -> std::io::Result<Arc<Mmap>> {
++    // SAFETY: see above.
++    Ok(Arc::new(unsafe { Mmap::map(file) }?))
+ }
+ 
+ /// Cached structures for HybridTripleAccess
+@@ -602,20 +612,19 @@ impl HybridCache {
+     /// - `u64`: File offset in the cache file where the OpIndex bitmap begins
+     pub fn from_hdt_path(hdt_path: impl AsRef<Path>) -> HybridCacheResult<(Self, u64)> {
+         let hdt_path = hdt_path.as_ref();
+-        let (cache, _cache_file) = Self::load_or_create(hdt_path, &HdtLayout::scan_path(hdt_path)?)?;
++        let (cache, _cache_map) = Self::load_or_create(hdt_path, &HdtLayout::scan_path(hdt_path)?)?;
+         let op_index_bitmap_offset = cache.op_index_bitmap_offset;
+         Ok((cache, op_index_bitmap_offset))
+     }
+ 
+     /// [`Self::from_hdt_path`], but checks the cache against `layout`, which
+-    /// the caller has scanned from the HDT file, and returns the open cache
+-    /// file in place of the op-index offset (which is
++    /// the caller has scanned from the HDT file, and returns a map of the
++    /// cache file in place of the op-index offset (which is
+     /// `op_index_bitmap_offset`). A caller that has mapped the HDT file can
+-    /// scan the mapping, which costs no system calls. Mapping the returned
+-    /// file rather than opening the cache path again guarantees the mapping
+-    /// holds the cache that was checked, even if another process has since
+-    /// replaced it.
+-    pub(crate) fn load_or_create(hdt_path: &Path, layout: &HdtLayout) -> HybridCacheResult<(Self, File)> {
++    /// scan the mapping, which costs no system calls. The cache was decoded
++    /// from the returned map, so the map holds the cache that was checked,
++    /// even if another process has since replaced the file.
++    pub(crate) fn load_or_create(hdt_path: &Path, layout: &HdtLayout) -> HybridCacheResult<(Self, Arc<Mmap>)> {
+         let canonical = canonical_hdt_path(hdt_path)?;
+         let (lock_file, lock_path) = open_cache_lock_file(&canonical)?;
+ 
+@@ -630,11 +639,11 @@ impl HybridCache {
+         })?;
+ 
+         match Self::open_checked(&cache_path, layout) {
+-            Ok(Checked::Verified(cache, cache_file)) => {
++            Ok(Checked::Verified(cache, cache_map)) => {
+                 debug!("Loaded cache successfully");
+                 debug!("{cache:#?}");
+                 unlock_cache_lock(&lock_file, &lock_path, "shared")?;
+-                return Ok((*cache, cache_file));
++                return Ok((*cache, cache_map));
+             }
+             Ok(Checked::NoFingerprint(_)) => {
+                 info!("Cache {} predates cache fingerprints; trying to rebuild it", cache_path.display());
+@@ -658,26 +667,25 @@ impl HybridCache {
+         // Re-check after acquiring the exclusive lock — another process may
+         // have generated the cache while we were waiting.
+         let result = match Self::open_checked(&cache_path, layout) {
+-            Ok(Checked::Verified(cache, cache_file)) => Ok((*cache, cache_file)),
+-            Ok(Checked::NoFingerprint(cache_file)) => Self::rebuild_or_keep(hdt_path, cache_file, layout),
+-            Err(_) => Self::write_cache(hdt_path),
++            Ok(Checked::Verified(cache, cache_map)) => Ok((*cache, cache_map)),
++            Ok(Checked::NoFingerprint(cache_map)) => Self::rebuild_or_keep(hdt_path, cache_map, layout),
++            Err(_) => Self::write_cache_and_map(hdt_path),
+         };
+         unlock_cache_lock(&lock_file, &lock_path, "exclusive")?;
+         result
+     }
+ 
+-    /// Opens the cache at `cache_path` and checks it against `layout`,
+-    /// reading it in full only if its control information matches.
++    /// Maps the cache at `cache_path` and checks it against `layout`,
++    /// decoding it in full only if its control information matches.
+     fn open_checked(cache_path: &Path, layout: &HdtLayout) -> HybridCacheResult<Checked> {
+-        let mut cache_file = File::open(cache_path)?;
+-        let control_info = ControlInfo::read(&mut BufReader::new(&cache_file))?;
++        let cache_map = map_file(&File::open(cache_path)?)?;
++        let control_info = ControlInfo::read(&mut std::io::Cursor::new(&cache_map[..]))?;
+         if !check_control_info(&control_info, layout)? {
+-            return Ok(Checked::NoFingerprint(cache_file));
++            return Ok(Checked::NoFingerprint(cache_map));
+         }
+-        cache_file.rewind()?;
+-        let cache = Self::read_from_reader(&mut BufReader::new(&cache_file))?;
++        let cache = Self::read_from_bytes(&cache_map)?;
+         cache.check(layout)?;
+-        Ok(Checked::Verified(Box::new(cache), cache_file))
++        Ok(Checked::Verified(Box::new(cache), cache_map))
+     }
+ 
+     /// Replaces a cache written before fingerprints were added. Where no new
+@@ -685,20 +693,19 @@ impl HybridCache {
+     /// its offsets match the HDT file: its contents can't be checked, but
+     /// failing instead would leave such a file with no cache at all.
+     fn rebuild_or_keep(
+-        hdt_path: &Path, mut old_file: File, layout: &HdtLayout,
+-    ) -> HybridCacheResult<(Self, File)> {
+-        let error = match Self::write_cache(hdt_path) {
++        hdt_path: &Path, old_map: Arc<Mmap>, layout: &HdtLayout,
++    ) -> HybridCacheResult<(Self, Arc<Mmap>)> {
++        let error = match Self::write_cache_and_map(hdt_path) {
+             Ok(rebuilt) => return Ok(rebuilt),
+             Err(error) => error,
+         };
+-        old_file.rewind()?;
+-        let cache = Self::read_from_reader(&mut BufReader::new(&old_file))?;
++        let cache = Self::read_from_bytes(&old_map)?;
+         cache.check(layout)?;
+         info!(
+             "Cannot rebuild the cache for {} ({error}); using the existing one, which has no fingerprint to check",
+             hdt_path.display()
+         );
+-        Ok((cache, old_file))
++        Ok((cache, old_map))
+     }
+ 
+     /// Get the cache file path for a given HDT file
+@@ -725,6 +732,12 @@ impl HybridCache {
+         Ok((cache, op_index_bitmap_offset))
+     }
+ 
++    /// [`Self::write_cache`], but returns a map of the new cache file.
++    fn write_cache_and_map(hdt_path: &Path) -> HybridCacheResult<(Self, Arc<Mmap>)> {
++        let (cache, cache_file) = Self::write_cache(hdt_path)?;
++        Ok((cache, map_file(&cache_file)?))
++    }
++
+     /// [`Self::write_cache_from_hdt_file`], but returns the new cache file in
+     /// place of the op-index offset.
+     fn write_cache(hdt_path: &Path) -> HybridCacheResult<(Self, File)> {
+@@ -921,20 +934,28 @@ impl HybridCache {
+     ///
+     /// The cache is not checked against any HDT file; [`Self::from_hdt_path`] does that.
+     pub fn read_from_file<P: AsRef<Path>>(path: P) -> HybridCacheResult<(Self, u64)> {
+-        let cache = Self::read_from_reader(&mut BufReader::new(File::open(path)?))?;
++        let cache = Self::read_from_bytes(&map_file(&File::open(path)?)?)?;
+         let op_index_bitmap_offset = cache.op_index_bitmap_offset;
+         Ok((cache, op_index_bitmap_offset))
+     }
+ 
+-    /// Reads a cache from the start of `reader`, without checking it against
+-    /// any HDT file.
+-    fn read_from_reader<R: BufRead>(reader: &mut R) -> HybridCacheResult<Self> {
++    /// Reads a cache from `bytes`, the contents of a cache file, without
++    /// checking it against any HDT file.
++    fn read_from_bytes(bytes: &[u8]) -> HybridCacheResult<Self> {
++        let mut reader = std::io::Cursor::new(bytes);
++        let reader = &mut reader;
+         // Read and verify ControlInfo
+         let control_info = ControlInfo::read(reader)?;
+         check_kind(&control_info)?;
+ 
+-        // Read wavelet_y using bincode
+-        let wavelet_y: WT = bincode::serde::decode_from_std_read(reader, bincode::config::standard())?;
++        // Decode wavelet_y straight from the bytes. From a slice, bincode
++        // decodes each integer in place; from a reader, it copies each one
++        // out through read_exact, whose cost depends on how the compiler
++        // happens to inline it.
++        let start = usize::try_from(reader.position()).map_err(std::io::Error::other)?;
++        let (wavelet_y, decoded): (WT, usize) =
++            bincode::serde::decode_from_slice(&bytes[start..], bincode::config::standard())?;
++        reader.set_position(u64::try_from(start + decoded).map_err(std::io::Error::other)?);
+ 
+         // Read HDT file offsets
+         let mut bitmap_y_offset_bytes = [0u8; 8];

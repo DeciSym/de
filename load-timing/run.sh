@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the load-timing experiment's measurements once the workflow has built
 # everything (see .github/workflows/load-timing.yml). "base" is main's build
-# of de, "head" #61's.
+# of de, "head" #61's, and "fix" #61's with the fix to hdt, if it was built.
 #
 # Writes one JSON object per probe run to $OUT/results.jsonl, the benchmark's
 # output to $OUT/bench-*.txt, and what strace and perf report to $OUT.
@@ -14,6 +14,18 @@ mkdir -p "$OUT" "$WORK"
 results=$OUT/results.jsonl
 declare -A DIR=([base]=$BASE_DIR [head]=$HEAD_DIR)
 declare -A OTHER=([base]=head [head]=base)
+sides=(base head)
+if [ -n "${FIX_DIR:-}" ] && [ -x "$BIN/fix-probe" ]; then
+  sides+=(fix)
+  DIR[fix]=$FIX_DIR
+fi
+hdt_labels=()
+for rev in $HDT_REVS; do
+  hdt_labels+=("${rev:0:7}")
+done
+if [ -x "$BIN/hdt-probe-fix" ]; then
+  hdt_labels+=(fix)
+fi
 
 say() { printf '%s\n' "$*" >&2; }
 
@@ -31,7 +43,7 @@ record() {
 # 1. The benchmark group itself, as CI runs it. Its first run on each side
 # builds that side's dataset.hdt and cache file, as in CI.
 for round in $(seq "$ROUNDS"); do
-  for side in base head; do
+  for side in "${sides[@]}"; do
     say "== sparql_http_overhead, $side, round $round"
     "$BIN/$side-bench" --bench sparql_http_overhead --noplot >"$OUT/bench-$side-$round.txt" 2>&1 \
       || say "FAILED: the benchmark on $side"
@@ -50,8 +62,7 @@ for side in base head; do
   "$BIN/$side-probe" --hdt "$copy/dataset.hdt" --mode direct --iterations 1 --warmup 0 >/dev/null \
     || say "FAILED: building $side's cache for $copy"
 done
-for rev in $HDT_REVS; do
-  short=${rev:0:7}
+for short in "${hdt_labels[@]}"; do
   mkdir -p "$WORK/hdt-$short"
   cp "${DIR[head]}/dataset.hdt" "$WORK/hdt-$short/"
   "$BIN/hdt-probe-$short" --hdt "$WORK/hdt-$short/dataset.hdt" --iterations 1 --warmup 0 >/dev/null \
@@ -62,7 +73,7 @@ done
 for round in $(seq "$ROUNDS"); do
   say "== de probes, round $round"
   for mode in "snapshot" "snapshot --server" "direct"; do
-    for side in base head; do
+    for side in "${sides[@]}"; do
       # $mode is split on purpose.
       record "$BIN/$side-probe" --hdt "${DIR[$side]}/dataset.hdt" --mode $mode \
         --iterations "$N" --warmup "$WARMUP" --label "$side" --round "$round"
@@ -80,8 +91,7 @@ done
 for round in $(seq "$ROUNDS"); do
   say "== hdt probes, round $round"
   for pool in "" "--pool"; do
-    for rev in $HDT_REVS; do
-      short=${rev:0:7}
+    for short in "${hdt_labels[@]}"; do
       # $pool is split on purpose: empty or one argument.
       record "$BIN/hdt-probe-$short" --hdt "$WORK/hdt-$short/dataset.hdt" $pool \
         --iterations "$N" --warmup "$WARMUP" --label "$short" --round "$round"
@@ -93,7 +103,7 @@ done
 # lengths, so that what a run does once cancels out. -w times each call
 # from entry to exit.
 if command -v strace >/dev/null; then
-  for side in base head; do
+  for side in "${sides[@]}"; do
     for n in 500 1500; do
       strace -f -c -w -o "$OUT/strace-$side-$n.txt" "$BIN/$side-probe" --hdt "${DIR[$side]}/dataset.hdt" \
         --mode snapshot --iterations "$n" --warmup 0 --label "$side" >/dev/null \
@@ -107,7 +117,7 @@ fi
 # 6. Where the time goes, by perf: counters, then samples of user and kernel
 # code.
 if perf stat -e task-clock -o /dev/null true 2>/dev/null; then
-  for side in base head; do
+  for side in "${sides[@]}"; do
     probe=("$BIN/$side-probe" --hdt "${DIR[$side]}/dataset.hdt" --mode snapshot --warmup "$WARMUP" --label "$side")
     perf stat -e task-clock,context-switches,cpu-migrations,page-faults,minor-faults,major-faults \
       -o "$OUT/perf-stat-$side.txt" -- "${probe[@]}" --iterations "$N" >/dev/null \

@@ -7,6 +7,9 @@
 # - de's loads phase by phase (open, ASK {}, drop), for main and for #61,
 #   with and without the HTTP server's threads, and without the store;
 # - hdt's loads alone, for each hdt commit between main's pin and #61's;
+# - all of these for #61 with a fix too: hdt decoding its cache from a map
+#   of the cache file (DeciSym/hdt#6, as load-timing/hdt-decode-from-map.patch
+#   on #61's pin);
 # - system calls per load (strace), and where the CPU time goes (perf).
 #
 # load-timing/run.sh runs the measurements and load-timing/summarize.py
@@ -35,6 +38,7 @@ env:
   MAIN_SHA: f2d23f316b6806cf21eab1627c785e841b66788e
   # hdt: main's pin; the merge from upstream; the commit after it; the merge
   # of DeciSym/hdt#3; #61's pin, which adds DeciSym/hdt#4 and #5.
+  HDT_FIX_BASE: bccef94f704f8f8c9bd48747e5e6b22342233829
   HDT_REVS: >-
     919c725fd5f0e42662f9e3824e3f96d86baa8bb4
     06b284ead08938aaa0fa3177727e0aad372f3a7a
@@ -57,7 +61,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       # This pull request's merge commit: #61's tree, with this experiment.
-      - name: Check out #61
+      - name: "Check out #61"
         uses: actions/checkout@v7
         with:
           path: head
@@ -139,7 +143,7 @@ jobs:
         run: |
           mapfile -t packages < <(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | "-p", .name')
           cargo clean --release "${packages[@]}"
-      - name: Build #61's benchmark and probe
+      - name: "Build #61's benchmark and probe"
         working-directory: head
         run: |
           mkdir -p examples
@@ -150,6 +154,31 @@ jobs:
           cargo build --release --locked --features server --example load_timing_probe --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["example"]) | .executable' >"$RUNNER_TEMP/exe"
           cp "$(cat "$RUNNER_TEMP/exe")" "$RUNNER_TEMP/bin/head-probe"
+      # The fix, committed on #61's pin in a clone of hdt, so that cargo
+      # fetches it as a git dependency, as it does hdt in every other build.
+      - name: Apply the fix to hdt
+        run: |
+          git clone -q https://github.com/DeciSym/hdt.git "$RUNNER_TEMP/hdt-fix"
+          cd "$RUNNER_TEMP/hdt-fix"
+          git checkout -q -b load-timing-fix "$HDT_FIX_BASE"
+          git apply "$GITHUB_WORKSPACE/head/load-timing/hdt-decode-from-map.patch"
+          git -c user.name=load-timing -c user.email=load-timing@example.invalid commit -q -am "Decode the hybrid cache from a map of its file"
+          echo "HDT_FIX_REV=$(git rev-parse HEAD)" >>"$GITHUB_ENV"
+      - name: "Build #61's benchmark and probe, with the fix"
+        run: |
+          cp -a head fix
+          cd fix
+          sed -i "s|^hdt = { git = \"https://github.com/DeciSym/hdt.git\", rev = \"$HDT_FIX_BASE\" }|hdt = { git = \"file://$RUNNER_TEMP/hdt-fix\", rev = \"$HDT_FIX_REV\" }|" Cargo.toml
+          grep -q "rev = \"$HDT_FIX_REV\"" Cargo.toml
+          # Resolves the new hdt. Nothing else in the lock changes.
+          cargo metadata --format-version 1 >/dev/null
+          git diff --stat
+          cargo bench --bench sparql_http --features server --no-run --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["bench"]) | .executable' >"$RUNNER_TEMP/exe"
+          cp "$(cat "$RUNNER_TEMP/exe")" "$RUNNER_TEMP/bin/fix-bench"
+          cargo build --release --features server --example load_timing_probe --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["example"]) | .executable' >"$RUNNER_TEMP/exe"
+          cp "$(cat "$RUNNER_TEMP/exe")" "$RUNNER_TEMP/bin/fix-probe"
       - name: Build the hdt probes
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/hdt-probe-target
@@ -163,6 +192,15 @@ jobs:
             cargo build --release --manifest-path "$dir/Cargo.toml"
             cp "$CARGO_TARGET_DIR/release/hdt-probe-$short" "$RUNNER_TEMP/bin/"
           done
+          dir=$RUNNER_TEMP/hdt-probe/fix
+          mkdir -p "$dir"
+          sed -e "s/@SHORT@/fix/g" \
+            -e "s|git = \"https://github.com/DeciSym/hdt.git\", rev = \"@REV@\"|git = \"file://$RUNNER_TEMP/hdt-fix\", rev = \"$HDT_FIX_REV\"|" \
+            head/load-timing/hdt-probe/Cargo.toml.in >"$dir/Cargo.toml"
+          grep -q "rev = \"$HDT_FIX_REV\"" "$dir/Cargo.toml"
+          cp head/load-timing/hdt-probe/main.rs "$dir/"
+          cargo build --release --manifest-path "$dir/Cargo.toml"
+          cp "$CARGO_TARGET_DIR/release/hdt-probe-fix" "$RUNNER_TEMP/bin/"
           ls -l "$RUNNER_TEMP/bin"
 
       - name: Measure
@@ -172,6 +210,7 @@ jobs:
           WORK: ${{ runner.temp }}/work
           BASE_DIR: ${{ github.workspace }}/base/benches/bsbm/${{ env.DE_BSBM_PRODUCT_COUNT }}
           HEAD_DIR: ${{ github.workspace }}/head/benches/bsbm/${{ env.DE_BSBM_PRODUCT_COUNT }}
+          FIX_DIR: ${{ github.workspace }}/fix/benches/bsbm/${{ env.DE_BSBM_PRODUCT_COUNT }}
         run: bash head/load-timing/run.sh
       - name: Summarize
         if: ${{ !cancelled() }}

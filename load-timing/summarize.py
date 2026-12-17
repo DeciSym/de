@@ -16,7 +16,7 @@ from pathlib import Path
 
 OUT = Path(sys.argv[1])
 REVS = [rev[:7] for rev in (sys.argv[2].split() if len(sys.argv) > 2 else [])]
-SIDES = {"base": "main", "head": "#61"}
+SIDES = {"base": "main", "head": "#61", "fix": "#61 + fix"}
 NAN = float("nan")
 
 
@@ -97,12 +97,14 @@ def benchmark_section():
     names = sorted({name for side in runs.values() for run in side for name in run})
     if not names:
         return "No benchmark results."
+    sides = [side for side in SIDES if runs[side]]
     rows = []
     for name in names:
-        base = [run.get(name, NAN) for run in runs["base"]]
-        head = [run.get(name, NAN) for run in runs["head"]]
-        rows.append([f"`{name}`", ranged(base), ranged(head), change(median(base), median(head))])
-    return table(["benchmark", "main", "#61", "#61 − main"], rows)
+        values = {side: [run.get(name, NAN) for run in runs[side]] for side in sides}
+        rows.append([f"`{name}`"] + [ranged(values[side]) for side in sides]
+                    + [change(median(values["base"]), median(values[side])) for side in sides if side != "base"])
+    return table(["benchmark"] + [SIDES[side] for side in sides]
+                 + [f"{SIDES[side]} − main" for side in sides if side != "base"], rows)
 
 
 def de_section(rows):
@@ -113,7 +115,8 @@ def de_section(rows):
     for mode, server, title in configs:
         by = {side: [r for r in rows if r["probe"] == "de" and r["label"] == side
                      and r["mode"] == mode and r["server"] == server] for side in SIDES}
-        if not any(by.values()):
+        sides = [side for side in SIDES if by[side]]
+        if not sides or "base" not in sides:
             continue
         body = []
         for key, label in [("total", "per iteration"), ("open", "open"), ("eval", "ASK and serialize"),
@@ -122,12 +125,14 @@ def de_section(rows):
                            ("sys_us", "system CPU"), ("minflt", "minor faults"),
                            ("vcsw", "voluntary switches"), ("ivcsw", "involuntary switches"),
                            ("threads", "threads")]:
-            base = [r[key] for r in by["base"]]
-            head = [r[key] for r in by["head"]]
+            values = {side: [r[key] for r in by[side]] for side in sides}
             digits = 3 if key in ("minflt", "vcsw", "ivcsw") else (0 if key == "threads" else 1)
-            body.append([label, ranged(base, digits), ranged(head, digits),
-                         change(median(base), median(head), digits)])
-        out.append(f"**{title}**\n\n" + table(["", "main", "#61", "#61 − main"], body))
+            body.append([label] + [ranged(values[side], digits) for side in sides]
+                        + [change(median(values["base"]), median(values[side]), digits)
+                           for side in sides if side != "base"])
+        out.append(f"**{title}**\n\n" + table(
+            [""] + [SIDES[side] for side in sides] + [f"{SIDES[side]} − main" for side in sides if side != "base"],
+            body))
     cross = {label: [r["total"] for r in rows if r["probe"] == "de" and r["label"] == label
                      and r["mode"] == "snapshot" and not r["server"]]
              for label in ("base", "base-on-head", "head-on-base", "head")}
@@ -143,7 +148,7 @@ def hdt_section(rows):
     out = []
     for mode, title in [("plain", "one thread"), ("pool", "after starting rayon's pool")]:
         body, first = [], None
-        for rev in REVS:
+        for rev in REVS + ["fix"]:
             runs = [r for r in rows if r["probe"] == "hdt" and r["label"] == rev and r["mode"] == mode]
             if not runs:
                 continue
@@ -181,13 +186,14 @@ def strace_section():
                      for name in set(short) | set(long)}
     if len(per) < 2:
         return "No strace results."
+    sides = [side for side in SIDES if side in per]
     names = sorted({name for side in per.values() for name, (calls, _) in side.items() if abs(calls) >= 0.01})
-    body = [[f"`{name}`", num(per["base"].get(name, (0, 0))[0], 2), num(per["head"].get(name, (0, 0))[0], 2),
-             num(per["base"].get(name, (0, 0))[1], 2), num(per["head"].get(name, (0, 0))[1], 2)] for name in names]
-    body.append(["total", num(sum(c for c, _ in per["base"].values()), 2), num(sum(c for c, _ in per["head"].values()), 2),
-                 num(sum(t for _, t in per["base"].values()), 2), num(sum(t for _, t in per["head"].values()), 2)])
+    body = [[f"`{name}`"] + [num(per[side].get(name, (0, 0))[0], 2) for side in sides]
+            + [num(per[side].get(name, (0, 0))[1], 2) for side in sides] for name in names]
+    body.append(["total"] + [num(sum(c for c, _ in per[side].values()), 2) for side in sides]
+                + [num(sum(t for _, t in per[side].values()), 2) for side in sides])
     return ("System calls per `get_snapshot` iteration, under strace (which slows each call down)\n\n"
-            + table(["call", "main calls", "#61 calls", "main µs", "#61 µs"], body))
+            + table(["call"] + [f"{SIDES[side]} calls" for side in sides] + [f"{SIDES[side]} µs" for side in sides], body))
 
 
 def perf_section():
@@ -215,7 +221,8 @@ def main():
         cpu = m.group(1).strip() if m else ""
     sections = [
         f"## Load timing on {cpu or 'this runner'}",
-        "main is f2d23f3; #61 is this pull request's base. Figures are medians over the rounds, "
+        "main is f2d23f3; #61 is this pull request's base; #61 + fix is #61 with "
+        "load-timing/hdt-decode-from-map.patch applied to its hdt. Figures are medians over the rounds, "
         "with the rounds' range in parentheses; times in µs. CPU time, faults and switches are per "
         "iteration, for the whole process.",
         "### The benchmark, as CI runs it (`sparql_http_overhead`)",
