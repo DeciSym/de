@@ -641,8 +641,6 @@ version = "0.11.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "de671bd27a75a797dc9ae289ba1e77276e75e2026408aab65185384e2d5cd3f6"
 dependencies = [
- "anstream",
- "anstyle",
  "env_filter",
  "log",
 ]
@@ -938,7 +936,7 @@ dependencies = [
 [[package]]
 name = "hdt"
 version = "0.7.3"
-source = "git+https://github.com/DeciSym/hdt.git?rev=919c725fd5f0e42662f9e3824e3f96d86baa8bb4#919c725fd5f0e42662f9e3824e3f96d86baa8bb4"
+source = "git+https://github.com/DeciSym/hdt.git?rev=0e7f293ddf627a7c1c6eb5d82e2fc9c96826a534#0e7f293ddf627a7c1c6eb5d82e2fc9c96826a534"
 dependencies = [
  "ahash",
  "bincode 2.0.1",
@@ -946,7 +944,6 @@ dependencies = [
  "bytesize",
  "console_error_panic_hook",
  "crc",
- "env_logger",
  "fs2",
  "getrandom 0.2.17",
  "getrandom 0.3.4",

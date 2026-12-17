@@ -33,7 +33,7 @@ use hdt::four_sect_dict::{ExtractError, IdKind};
 use hdt::hdt::Error;
 use hdt::header::Header;
 use hdt::triples::{Id, TripleId};
-use hdt::{Hdt, HdtHybrid};
+use hdt::{Cardinality, Hdt, HdtHybrid};
 
 type StringTriple = [Arc<str>; 3];
 
@@ -183,9 +183,9 @@ impl HdtAny {
 
     pub fn triples_with_pattern<'a>(
         &'a self,
-        sp: Option<&'a str>,
-        pp: Option<&'a str>,
-        op: Option<&'a str>,
+        sp: Option<&str>,
+        pp: Option<&str>,
+        op: Option<&str>,
     ) -> Box<dyn Iterator<Item = StringTriple> + 'a> {
         match self {
             Self::Hybrid(h) => h.triples_with_pattern(sp, pp, op),
@@ -193,11 +193,42 @@ impl HdtAny {
         }
     }
 
+    /// Forwards to [`HdtGeneric::cardinality`](hdt::HdtGeneric::cardinality).
+    pub fn cardinality(&self, sp: Option<&str>, pp: Option<&str>, op: Option<&str>) -> Cardinality {
+        match self {
+            Self::Hybrid(h) => h.cardinality(sp, pp, op),
+            Self::InMemory(h) => h.cardinality(sp, pp, op),
+        }
+    }
+
+    /// Forwards to
+    /// [`HdtGeneric::cardinality_with_id_pattern`](hdt::HdtGeneric::cardinality_with_id_pattern).
+    pub fn cardinality_with_id_pattern(&self, pattern: TripleId) -> Cardinality {
+        match self {
+            Self::Hybrid(h) => h.cardinality_with_id_pattern(pattern),
+            Self::InMemory(h) => h.cardinality_with_id_pattern(pattern),
+        }
+    }
+
+    /// Forwards to
+    /// [`HdtGeneric::triples_with_arc_pattern`](hdt::HdtGeneric::triples_with_arc_pattern).
+    pub fn triples_with_arc_pattern<'a>(
+        &'a self,
+        sp: Option<Arc<str>>,
+        pp: Option<Arc<str>>,
+        op: Option<Arc<str>>,
+    ) -> Box<dyn Iterator<Item = StringTriple> + 'a> {
+        match self {
+            Self::Hybrid(h) => h.triples_with_arc_pattern(sp, pp, op),
+            Self::InMemory(h) => h.triples_with_arc_pattern(sp, pp, op),
+        }
+    }
+
     pub fn triple_ids_with_pattern<'a>(
         &'a self,
-        sp: Option<&'a str>,
-        pp: Option<&'a str>,
-        op: Option<&'a str>,
+        sp: Option<&str>,
+        pp: Option<&str>,
+        op: Option<&str>,
     ) -> Box<dyn Iterator<Item = TripleId> + 'a> {
         match self {
             Self::Hybrid(h) => h.triple_ids_with_pattern(sp, pp, op),
@@ -282,6 +313,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cache_errors_fall_back_to_in_memory() -> anyhow::Result<()> {
+        use hdt::triples::HybridCacheError;
         use std::fs::Permissions;
         use std::os::unix::fs::PermissionsExt;
 
@@ -301,7 +333,10 @@ mod tests {
         if std::fs::File::create(dir.path().join("probe")).is_ok() {
             return Ok(()); // running as root: the directory can't be made read-only
         }
-        assert!(matches!(Hdt::new_hybrid_cache(&path), Err(Error::Cache(_))));
+        assert!(matches!(
+            Hdt::new_hybrid_cache(&path),
+            Err(Error::Cache(HybridCacheError::Unwritable { .. }))
+        ));
         let any = HdtAny::open_with_threshold(&path, Some(0))?;
         assert!(
             !any.is_hybrid(),
