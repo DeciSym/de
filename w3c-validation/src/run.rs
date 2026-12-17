@@ -10,7 +10,11 @@
 
 use super::{compare, manifest, report, *};
 use futures::future::BoxFuture;
-use oxrdf::{Dataset, Term, graph::CanonicalizationAlgorithm};
+use oxrdf::{
+    Dataset, Term,
+    graph::CanonicalizationAlgorithm,
+    vocab::{rdf, xsd},
+};
 use oxrdfio::{RdfFormat, RdfParser};
 use reasonable::reasoner::Reasoner;
 use sparesults::QueryResultsFormat;
@@ -323,7 +327,10 @@ fn run_entailment_case(
         };
     }
 
-    let closure = reasoner.view_output().to_vec();
+    let mut closure = reasoner.view_output().to_vec();
+    if matches!(regime.map(|r| r.trim_matches('"')), Some("RDF" | "RDFS")) {
+        add_literal_typing(&mut closure, recognized_datatypes);
+    }
     let expected_path = expected.expect("checked above");
     let expected_format = match manifest::rdf_format_from_path(expected_path) {
         Ok(f) => f,
@@ -349,6 +356,49 @@ fn run_entailment_case(
     }
 }
 
+/// Adds what rule rdfD1 of RDF 1.1 Semantics entails from `closure`: for each
+/// triple `xxx aaa "sss"^^ddd` with a recognized datatype `ddd`, the triples
+/// `xxx aaa _:nnn` and `_:nnn rdf:type ddd`, where `_:nnn` is a blank node
+/// allocated to the literal. A literal can't be the subject of a triple, so
+/// this is how a conclusion states that a literal is an instance of its
+/// datatype. RDF entailment always recognizes `xsd:string` and
+/// `rdf:langString`.
+fn add_literal_typing(closure: &mut Vec<oxrdf::Triple>, recognized_datatypes: &[String]) {
+    let recognized = |datatype: oxrdf::NamedNodeRef<'_>| {
+        datatype == xsd::STRING
+            || datatype == rdf::LANG_STRING
+            || recognized_datatypes.iter().any(|d| d == datatype.as_str())
+    };
+    let mut allocated: HashMap<oxrdf::Literal, oxrdf::BlankNode> = HashMap::new();
+    let mut entailed = Vec::new();
+    for triple in closure.iter() {
+        let Term::Literal(literal) = &triple.object else {
+            continue;
+        };
+        if !recognized(literal.datatype()) {
+            continue;
+        }
+        let node = allocated
+            .entry(literal.clone())
+            .or_insert_with(|| {
+                let node = oxrdf::BlankNode::default();
+                entailed.push(oxrdf::Triple::new(
+                    node.clone(),
+                    rdf::TYPE,
+                    literal.datatype().into_owned(),
+                ));
+                node
+            })
+            .clone();
+        entailed.push(oxrdf::Triple::new(
+            triple.subject.clone(),
+            triple.predicate.clone(),
+            node,
+        ));
+    }
+    closure.extend(entailed);
+}
+
 /// Formats the optional entailment regime for failure diagnostics.
 fn regime_suffix(regime: Option<&str>) -> String {
     regime.map_or_default(|r| format!(" [regime={r}]"))
@@ -369,6 +419,15 @@ fn dataset_to_triples(dataset: &Dataset) -> Vec<oxrdf::Triple> {
 #[allow(clippy::too_many_lines)]
 fn triples_are_entailed(expected: &[oxrdf::Triple], actual: &[oxrdf::Triple]) -> bool {
     fn semantically_equal_literals(a: &oxrdf::Literal, b: &oxrdf::Literal) -> bool {
+        /// The value of a numeric literal. integer and decimal share
+        /// decimal's value space; float's and double's are disjoint from it
+        /// and from each other.
+        enum Numeric {
+            Decimal(oxsdatatypes::Decimal),
+            Float(oxsdatatypes::Float),
+            Double(oxsdatatypes::Double),
+        }
+
         let xsd_string = "http://www.w3.org/2001/XMLSchema#string";
         let xsd_boolean = "http://www.w3.org/2001/XMLSchema#boolean";
         let xsd_integer = "http://www.w3.org/2001/XMLSchema#integer";
@@ -400,21 +459,28 @@ fn triples_are_entailed(expected: &[oxrdf::Triple], actual: &[oxrdf::Triple]) ->
             return av.is_some() && av == bv;
         }
 
-        let is_numeric_dt = |dt: &str| {
-            dt == xsd_integer || dt == xsd_decimal || dt == xsd_double || dt == xsd_float
+        // Two numeric literals denote the same value if their values are
+        // identical in XSD 1.1. In float and double, +0 and -0 differ, NaN is
+        // identical to itself, and lexical forms denote the value they round
+        // to at that precision, infinity if they overflow it.
+        let numeric = |dt: &str, value: &str| {
+            if dt == xsd_integer || dt == xsd_decimal {
+                value.parse().ok().map(Numeric::Decimal)
+            } else if dt == xsd_float {
+                value.parse().ok().map(Numeric::Float)
+            } else if dt == xsd_double {
+                value.parse().ok().map(Numeric::Double)
+            } else {
+                None
+            }
         };
-        let a_num = if is_numeric_dt(adt) {
-            a.value().parse::<f64>().ok()
-        } else {
-            None
-        };
-        let b_num = if is_numeric_dt(bdt) {
-            b.value().parse::<f64>().ok()
-        } else {
-            None
-        };
-        if let (Some(an), Some(bn)) = (a_num, b_num) {
-            return (an - bn).abs() < f64::EPSILON;
+        if let (Some(an), Some(bn)) = (numeric(adt, a.value()), numeric(bdt, b.value())) {
+            return match (an, bn) {
+                (Numeric::Decimal(x), Numeric::Decimal(y)) => x.is_identical_with(y),
+                (Numeric::Float(x), Numeric::Float(y)) => x.is_identical_with(y),
+                (Numeric::Double(x), Numeric::Double(y)) => x.is_identical_with(y),
+                _ => false,
+            };
         }
 
         a == b
