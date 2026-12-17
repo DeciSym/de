@@ -1,0 +1,18 @@
+# Template for one hdt-probe crate per hdt commit; the load-timing workflow
+# fills in @SHORT@ and @REV@. Its own workspace, so that it builds outside
+# de's.
+[package]
+name = "hdt-probe-@SHORT@"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "hdt-probe-@SHORT@"
+path = "main.rs"
+
+[dependencies]
+hdt = { git = "https://github.com/DeciSym/hdt.git", rev = "@REV@", default-features = false, features = ["cache"] }
+rayon = "1.11"
+
+[workspace]
