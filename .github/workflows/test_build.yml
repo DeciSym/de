@@ -31,6 +31,10 @@ on:
         type: string
         default: stable
 
+# The jobs only read the repository.
+permissions:
+  contents: read
+
 # A new push to a pull request cancels the run it supersedes. Runs on main are
 # never cancelled.
 concurrency:
@@ -59,18 +63,18 @@ jobs:
     name: end-to-end test
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       with:
         toolchain: ${{ inputs.toolchain || 'stable' }}
         cache: false
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: test
         save-if: ${{ github.ref == 'refs/heads/main' && (inputs.toolchain || 'stable') == 'stable' }}
-    - uses: taiki-e/install-action@v2
+    - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
       with:
         tool: cargo-nextest
 
@@ -85,14 +89,14 @@ jobs:
     name: server test
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       with:
         toolchain: ${{ inputs.toolchain || 'stable' }}
         cache: false
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: test
         save-if: false
@@ -106,7 +110,7 @@ jobs:
       run: cargo test --all-features --locked --test endpoint-kit
     - name: Upload the endpoint-kit reports
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: endpoint-kit-reports
         path: target/endpoint-kit-*.txt
@@ -117,14 +121,14 @@ jobs:
     name: W3C SPARQL/RDF conformance
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       with:
         toolchain: ${{ inputs.toolchain || 'stable' }}
         cache: false
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: test
         save-if: false
@@ -140,21 +144,79 @@ jobs:
     name: docker image test
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: recursive
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       with:
         toolchain: ${{ inputs.toolchain || 'stable' }}
         cache: false
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: release
         save-if: ${{ github.ref == 'refs/heads/main' && (inputs.toolchain || 'stable') == 'stable' }}
     # `make release` runs `init`, which installs both when they're missing.
     # Prebuilt binaries save compiling them on every run.
-    - uses: taiki-e/install-action@v2
+    - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
       with:
         tool: cargo-deb,cargo-machete
     - name: Run Docker test
       run: make docker.test
+
+  # The one job on Windows: every test, then the binary a Windows user would
+  # run, kept as an artifact of the run. It is a build to try, not a release:
+  # it isn't signed, and downloading it takes a GitHub account.
+  windows:
+    name: Windows test and binary
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        submodules: recursive
+    - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      with:
+        toolchain: ${{ inputs.toolchain || 'stable' }}
+        components: clippy
+        cache: false
+    # Its own key: this job's cache holds the test build and the release build.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: windows
+        save-if: ${{ github.ref == 'refs/heads/main' && (inputs.toolchain || 'stable') == 'stable' }}
+
+    # As `make lint` does on Linux in lint.yml. Code that is only compiled on
+    # Windows, or only left unused there, is only linted here. With the stable
+    # toolchain only, as there: nightly's new lints aren't ones to fail on. A
+    # step for each command, as PowerShell only fails a step on its last one.
+    - name: Run clippy with the default features
+      if: ${{ (inputs.toolchain || 'stable') == 'stable' }}
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings -W clippy::pedantic
+    - name: Run clippy with every feature
+      if: ${{ (inputs.toolchain || 'stable') == 'stable' }}
+      run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -W clippy::pedantic
+
+    # Every test target, the server and W3C ones included, and the doc tests.
+    - name: Run the tests
+      run: cargo test --workspace --all-features --locked
+
+    # The default features, so without the server. The C runtime is linked
+    # dynamically, Rust's default for this target, so Microsoft's updates patch
+    # it and not a new build of de: the binary needs the Microsoft Visual C++
+    # Redistributable.
+    - name: Build the binary
+      run: cargo build --release --locked --bin de
+    - name: Run the binary
+      run: target\release\de.exe --version
+    - name: Gather the files to keep
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\de-windows" | Out-Null
+        Copy-Item target\release\de.exe, LICENSE -Destination "$env:RUNNER_TEMP\de-windows"
+    - name: Upload the binary
+      if: ${{ (inputs.toolchain || 'stable') == 'stable' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: de-windows-x86_64-${{ github.sha }}
+        path: ${{ runner.temp }}/de-windows/
+        retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
+        if-no-files-found: error

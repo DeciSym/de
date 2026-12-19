@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# The job only reads the repository.
+permissions:
+  contents: read
+
 # A new push to a pull request cancels the run it supersedes. Runs on main are
 # never cancelled.
 concurrency:
@@ -21,21 +25,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # The server feature embeds templates/yasgui, so clippy needs the submodule.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           components: rustfmt, clippy
           cache: false
       # Caching follows the note in test_build.yml: one key per kind of build,
       # written only by main.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # A prebuilt binary; `make lint` would otherwise compile it from source.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-machete
       - name: Lint

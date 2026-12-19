@@ -1,0 +1,15 @@
+# The workflows name each action by the hash of a commit, which can't be moved
+# the way a tag can, with its version in a comment. Dependabot keeps both up to
+# date: one pull request a week for all the actions, and only for versions that
+# have been out for a week.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    groups:
+      github-actions:
+        patterns: ["*"]
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
