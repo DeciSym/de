@@ -858,12 +858,12 @@ fn create_empty_hdt_for_named_graph() -> anyhow::Result<(String, String)> {
         .suffix(".nt")
         .append(true)
         .tempfile_in(tmp_dir.path())?;
-    let hdt = hdt::Hdt::read_nt(empty_nt.path())
-        .map_err(|e| anyhow::anyhow!("failed to create empty HDT for named graph: {e}"))?;
     let empty_hdt = Builder::new()
         .suffix(".hdt")
         .append(true)
         .tempfile_in(tmp_dir.path())?;
+    let hdt = create::nt_file_to_hdt_in_memory(empty_nt.path(), empty_hdt.path())
+        .map_err(|e| anyhow::anyhow!("failed to create empty HDT for named graph: {e}"))?;
     let mut writer = BufWriter::new(&empty_hdt);
     hdt.write(&mut writer)?;
     writer.flush()?;
@@ -1028,6 +1028,7 @@ mod tests {
         TMPDIR_LOCK.lock().await
     }
 
+    #[cfg(unix)]
     fn lock_tmpdir_sync() -> MutexGuard<'static, ()> {
         TMPDIR_LOCK.blocking_lock()
     }

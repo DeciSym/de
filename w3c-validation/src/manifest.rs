@@ -17,6 +17,7 @@ use std::{
     io::{BufReader, Read},
     path::{Path, PathBuf},
 };
+use url::Url;
 
 pub(super) fn discover_manifest_cases() -> anyhow::Result<Vec<W3cManifestCase>> {
     let root = super::w3c_resources_root();
@@ -39,7 +40,7 @@ fn collect_cases_from_manifest(
     cases: &mut Vec<W3cManifestCase>,
     seen: &mut HashSet<String>,
 ) -> anyhow::Result<()> {
-    let manifest_path = manifest_path.canonicalize()?;
+    let manifest_path = canonical_path(manifest_path)?;
     if !visited.insert(manifest_path.clone()) {
         return Ok(());
     }
@@ -873,6 +874,16 @@ fn parse_manifest_graph(path: &Path, format: RdfFormat) -> anyhow::Result<oxrdf:
     Ok(graph)
 }
 
+/// Canonicalizes a path, without the `\\?\` that Windows puts before one: a
+/// path that has it can't be joined with one that has `/` in it, as the
+/// manifests' paths do.
+fn canonical_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    Ok(Url::from_file_path(&path)
+        .and_then(|url| url.to_file_path())
+        .unwrap_or(path))
+}
+
 /// Converts a filesystem path into a `file://` IRI.
 pub(super) fn manifest_file_uri(path: &Path) -> String {
     de::file_graph_uri_for_path(path).unwrap_or_else(|_| {
@@ -893,11 +904,7 @@ fn term_to_path(manifest_path: &Path, manifest_base: &Path, term: &Term) -> Opti
                 return None;
             }
             if iri.starts_with("file://") {
-                let mut path = iri.trim_start_matches("file://").to_owned();
-                if let Some(rest) = path.strip_prefix("localhost/") {
-                    path = format!("/{rest}");
-                }
-                return Some(Path::new(&path).to_path_buf());
+                return Url::parse(iri).ok()?.to_file_path().ok();
             }
             if iri.starts_with("http://") || iri.starts_with("https://") {
                 return None;

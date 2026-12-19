@@ -116,7 +116,10 @@ pub async fn do_create_with_options(
             rdf_result.unknown_files
         ));
     }
-    let mut new_hdt = read_nt_hdt_safe(Path::new(&rdf_result.combined_rdf_path))?;
+    let combined_rdf = Path::new(&rdf_result.combined_rdf_path);
+    let mut new_hdt =
+        nt_file_to_hdt_in_memory(combined_rdf, hdt_name.map_or(combined_rdf, Path::new))
+            .map_err(|e| anyhow::anyhow!("Error converting combined RDF to HDT: {e}"))?;
     if let Some(new_hdt_file) = hdt_name {
         if let Some(graph_iri) = graph_iri {
             hdt_meta::set_graph_iri_metadata_in_hdt(&mut new_hdt, graph_iri)?;
@@ -179,14 +182,31 @@ pub fn write_hdt_to_path(hdt: &hdt::Hdt, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_nt_hdt_safe(path: &Path) -> anyhow::Result<hdt::Hdt> {
-    hdt::Hdt::read_nt(path)
-        .map_err(|e| anyhow::anyhow!("Error converting combined RDF to HDT: {e}"))
+/// Build an HDT in memory from the N-Triples file at `nt`.
+///
+/// An HDT's header describes its dataset, which needs an IRI: here, the
+/// `file:` IRI of `named_after`, the path the HDT is to be written to, or `nt`
+/// itself for an HDT that is only held in memory.
+///
+/// `hdt::Hdt::read_nt` isn't used as it names the dataset `file://` and the
+/// canonical path of `nt`, which isn't an IRI on Windows, where that path is
+/// `\\?\C:\...`, or wherever the path has a space: reading such a header back
+/// loses the dataset's statements.
+///
+/// # Errors
+///
+/// Returns an error if `named_after` has no `file:` IRI, or `nt` can't be read
+/// or isn't valid N-Triples.
+pub fn nt_file_to_hdt_in_memory(nt: &Path, named_after: &Path) -> anyhow::Result<hdt::Hdt> {
+    let dataset_iri = crate::graph_iri::file_graph_uri_for_path(named_after)?;
+    let mut builder = hdt::HdtBuilder::new();
+    builder.load_nt_file(nt)?;
+    Ok(builder.finish(&dataset_iri)?)
 }
 
 /// Convert an N-Triples file at `nt` into an HDT file at `dest`.
 ///
-/// The upstream `hdt` crate's `read_nt` can panic on certain malformed
+/// The upstream `hdt` crate's conversion can panic on certain malformed
 /// inputs (the W3C suite has cases shaped like
 /// `bits_per_entry == 0`); this helper wraps the call in `catch_unwind`
 /// and reports the panic payload as an `anyhow::Error` instead of
@@ -201,8 +221,9 @@ fn read_nt_hdt_safe(path: &Path) -> anyhow::Result<hdt::Hdt> {
 /// which already opens via the same dispatch and would just rebuild the
 /// cache redundantly.
 pub fn nt_file_to_hdt(nt: &Path, dest: &Path, prewarm: bool) -> anyhow::Result<()> {
-    let hdt_conversion =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hdt::Hdt::read_nt(nt)));
+    let hdt_conversion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        nt_file_to_hdt_in_memory(nt, dest)
+    }));
     let hdt = match hdt_conversion {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
@@ -575,6 +596,44 @@ mod tests {
     use std::sync::Arc;
     use tempfile::Builder;
     use tempfile::tempdir;
+
+    /// The header names the dataset after the HDT file, and all of it is read
+    /// back from the file: reading a header skips each line that isn't valid
+    /// N-Triples, as every line about a dataset whose name isn't an IRI is.
+    #[tokio::test]
+    async fn header_names_the_dataset_after_the_hdt_file() -> anyhow::Result<()> {
+        use hdt::containers::rdf::Id;
+
+        let tmp = tempdir()?;
+        let nt_path = tmp.path().join("in.nt");
+        let out_hdt = tmp.path().join("a b[1].hdt");
+        write(
+            &nt_path,
+            "<http://example.org/s> <http://example.org/p> <http://example.org/o> .\n",
+        )?;
+
+        let hdt = do_create(
+            out_hdt
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid output path"))?,
+            &[nt_path
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid input path"))?
+                .to_string()],
+        )
+        .await?;
+
+        let dataset = Id::Named(crate::graph_iri::file_graph_uri_for_path(&out_hdt)?);
+        assert!(
+            hdt.header().body.iter().any(|t| t.subject == dataset),
+            "no statement about {dataset:?} in {:?}",
+            hdt.header().body
+        );
+        let read = hdt::header::Header::read_from_hdt_path(&out_hdt)
+            .map_err(|e| anyhow::anyhow!("error reading the header back: {e}"))?;
+        assert_eq!(read.body, hdt.header().body);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn create_fails_when_multiple_named_graphs_are_merged_without_override()
@@ -1015,6 +1074,8 @@ mod tests {
     /// Returns a deterministic per-path id for tests, so the same path always
     /// maps to the same `NamedNode`.
     fn test_file_id(path: &str) -> EnrichResult<NamedNode> {
+        // An IRI can't hold the '\\' of a Windows path.
+        let path = path.replace('\\', "/");
         Ok(NamedNode::new(format!("http://example.org/file/{path}"))?)
     }
 

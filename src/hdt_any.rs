@@ -321,7 +321,8 @@ mod tests {
         let nt = dir.path().join("empty.nt");
         std::fs::write(&nt, "")?;
         let path = dir.path().join("empty.hdt");
-        crate::create::write_hdt_to_path(&Hdt::read_nt(&nt)?, &path)?;
+        let hdt = crate::create::nt_file_to_hdt_in_memory(&nt, &path)?;
+        crate::create::write_hdt_to_path(&hdt, &path)?;
         // Even with the threshold forced to 0 (which would prefer hybrid),
         // empty HDTs hit the EmptyHdt fallback and end up in-memory.
         let any = HdtAny::open_with_threshold(&path, Some(0))?;

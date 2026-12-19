@@ -567,6 +567,58 @@ async fn test_query_mixed_hdt_and_rdf_inputs() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A literal is found by its value, and comes back with that value, whatever
+/// characters N-Triples and SPARQL would have escaped in it.
+#[tokio::test]
+async fn test_query_literals_with_escapes() -> anyhow::Result<()> {
+    let literals = [
+        r#""say \"hi\"""#,
+        r#""ends in a quote\"""#,
+        r#""line\nbreak\r\ttab"@en"#,
+        r#""back\\slash\\""#,
+        r#""looks \"typed\"^^<http://example.org/no>"^^<http://example.org/type>"#,
+        r#""looks tagged\"@en""#,
+        r#""12"^^<http://www.w3.org/2001/XMLSchema#integer>"#,
+        r#""""#,
+    ];
+    let tmp_dir = tempdir()?;
+    let path = |name: &str| tmp_dir.path().join(name).to_string_lossy().to_string();
+    let triples: Vec<String> = literals
+        .iter()
+        .enumerate()
+        .map(|(i, literal)| format!("<http://example.org/s{i}> <http://example.org/p> {literal} ."))
+        .collect();
+    std::fs::write(path("data.nt"), triples.join("\n"))?;
+    create::do_create(&path("data.hdt"), &[path("data.nt")]).await?;
+
+    for (literal, triple) in literals.iter().zip(&triples) {
+        std::fs::write(
+            path("query.rq"),
+            format!("CONSTRUCT {{ ?s ?p {literal} }} WHERE {{ ?s ?p {literal} }}"),
+        )?;
+        let by_value = query_output(
+            &[path("data.hdt")],
+            &path("query.rq"),
+            query::EntailmentMode::Off,
+            &query::DeOutput::NTRIPLE,
+        )
+        .await?;
+        assert_eq!(by_value.trim(), triple);
+    }
+
+    let all = query_output(
+        &[path("data.hdt")],
+        "tests/resources/construct-all.rq",
+        query::EntailmentMode::Off,
+        &query::DeOutput::NTRIPLE,
+    )
+    .await?;
+    let mut all: Vec<&str> = all.lines().collect();
+    all.sort_unstable();
+    assert_eq!(all, triples);
+    Ok(())
+}
+
 /// Several `--sparql` files run in the order given, each writing its own
 /// result, header included.
 #[test]

@@ -127,6 +127,10 @@ async fn test_create_accepts_each_rdf_serialization() -> anyhow::Result<()> {
 #[test]
 fn test_create_cli_failures_leave_nothing_behind() -> anyhow::Result<()> {
     let work = tempdir()?;
+    // What the system says of a path whose directory doesn't exist:
+    // ERROR_PATH_NOT_FOUND on Windows, ENOENT elsewhere.
+    let no_such_dir =
+        std::io::Error::from_raw_os_error(if cfg!(windows) { 3 } else { 2 }).to_string();
     let cases: [(&str, String, &str); 3] = [
         (
             "tests/resources/invalid.nt",
@@ -150,7 +154,7 @@ fn test_create_cli_failures_leave_nothing_behind() -> anyhow::Result<()> {
                 .join("no-such-dir/banana.hdt")
                 .to_string_lossy()
                 .to_string(),
-            "No such file or directory",
+            &no_such_dir,
         ),
     ];
     for (data, output_name, reason) in cases {

@@ -1,10 +1,11 @@
 use crate::graph_iri::{insert_graph_mapping, resolve_hdt_graph_path, resolve_named_graph_path};
 use crate::hdt_any::HdtAny;
+use oxrdf::vocab::xsd;
 use sparesults::{QueryResultsFormat, QueryResultsSerializer};
 use spareval::{
     CancellationToken, InternalQuad, QueryEvaluationError, QueryEvaluator, QueryableDataset,
 };
-use spargebra::term::{BlankNode, NamedNode, Term};
+use spargebra::term::{BlankNode, Literal, NamedNode, Term};
 use spargebra::{Query, SparqlParser};
 use std::{
     collections::{HashMap, HashSet},
@@ -324,13 +325,7 @@ pub fn hdt_bgp_str_to_term(s: &str) -> Result<Term, Error> {
     match s.chars().next() {
         None => Err(Error::new(ErrorKind::InvalidData, "empty input")),
         // Double-quote delimiters are used around the string.
-        Some('"') => match Term::from_str(s) {
-            Ok(s) => Ok(s),
-            Err(e) => Err(Error::new(
-                ErrorKind::InvalidData,
-                format!("literal parse error {e} for {s}"),
-            )),
-        },
+        Some('"') => hdt_str_to_literal(s).map(Term::from),
         // Underscore prefix indicating a Blank Node.
         Some('_') => match BlankNode::from_str(s) {
             Ok(n) => Ok(n.into()),
@@ -354,12 +349,54 @@ pub fn hdt_bgp_str_to_term(s: &str) -> Result<Term, Error> {
     }
 }
 
+/// Reads a literal as an HDT dictionary holds it: its value between quotes,
+/// then its language tag or datatype. The value is as it is, with no escapes,
+/// so it can hold quotes itself, and the last quote is the one that ends it: a
+/// language tag or an IRI can't hold one.
+fn hdt_str_to_literal(s: &str) -> Result<Literal, Error> {
+    let invalid = |reason: &dyn std::fmt::Display| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("literal parse error {reason} for {s}"),
+        )
+    };
+    let (value, suffix) = s
+        .strip_prefix('"')
+        .and_then(|rest| rest.rsplit_once('"'))
+        .ok_or_else(|| invalid(&"missing quote"))?;
+    if suffix.is_empty() {
+        Ok(Literal::new_simple_literal(value))
+    } else if let Some(language) = suffix.strip_prefix('@') {
+        Literal::new_language_tagged_literal(value, language).map_err(|e| invalid(&e))
+    } else if let Some(datatype) = suffix
+        .strip_prefix("^^<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        let datatype = NamedNode::new(datatype).map_err(|e| invalid(&e))?;
+        Ok(Literal::new_typed_literal(value, datatype))
+    } else {
+        Err(invalid(&"unexpected text after the closing quote"))
+    }
+}
+
 /// Convert triple string formats from `OxRDF` to HDT.
+///
+/// A literal's value goes in as it is, not escaped as in N-Triples, since that
+/// is how HDT dictionaries hold it.
 #[must_use]
 pub fn term_to_hdt_bgp_str(term: Term) -> String {
     match term {
         Term::NamedNode(named_node) => named_node.into_string(),
-        Term::Literal(literal) => literal.to_string(),
+        Term::Literal(literal) => {
+            let value = literal.value();
+            if let Some(language) = literal.language() {
+                format!("\"{value}\"@{language}")
+            } else if literal.datatype() == xsd::STRING {
+                format!("\"{value}\"")
+            } else {
+                format!("\"{value}\"^^<{}>", literal.datatype().as_str())
+            }
+        }
         Term::BlankNode(s) => s.to_string(),
     }
 }

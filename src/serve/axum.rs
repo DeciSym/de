@@ -695,6 +695,13 @@ mod tests {
         assert!(body_text(response).await.contains("limited to 64 bytes"));
     }
 
+    /// Whether `error` came of an address in use, whose text differs by system.
+    fn is_in_use(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::AddrInUse)
+    }
+
     /// An address that's taken is an error, even from async code, where
     /// dropping the server's unused runtime would panic.
     #[tokio::test]
@@ -705,7 +712,7 @@ mod tests {
         let error = spawn(service(&dir), &bind, &ServerConfig::default())
             .err()
             .expect("bound an address that was taken");
-        assert!(format!("{error:#}").contains("in use"), "{error:#}");
+        assert!(is_in_use(&error), "{error:#}");
         assert!(format!("{error:#}").contains(&bind), "{error:#}");
     }
 
@@ -737,7 +744,7 @@ mod tests {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let free: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let error = bind_usable([free, taken.local_addr().unwrap()]).unwrap_err();
-        assert!(format!("{error:#}").contains("in use"), "{error:#}");
+        assert!(is_in_use(&error), "{error:#}");
     }
 
     #[test]

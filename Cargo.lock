@@ -938,7 +938,7 @@ dependencies = [
 [[package]]
 name = "hdt"
 version = "0.7.3"
-source = "git+https://github.com/DeciSym/hdt.git?rev=919c725fd5f0e42662f9e3824e3f96d86baa8bb4#919c725fd5f0e42662f9e3824e3f96d86baa8bb4"
+source = "git+https://github.com/DeciSym/hdt.git?rev=958e47bf77264725d02acb05b60689bb4bc7d994#958e47bf77264725d02acb05b60689bb4bc7d994"
 dependencies = [
  "ahash",
  "bincode 2.0.1",
@@ -946,7 +946,6 @@ dependencies = [
  "bytesize",
  "console_error_panic_hook",
  "crc",
- "env_logger",
  "fs2",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -2422,6 +2421,7 @@ dependencies = [
  "reasonable",
  "sparesults",
  "spargebra",
+ "url",
 ]
 
 [[package]]

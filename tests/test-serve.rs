@@ -112,9 +112,12 @@ mod server_tests {
         Ok((tmp_dir, store))
     }
 
+    /// The IRI of the graph in a file, which comes from the file's canonical
+    /// path: on Windows the temporary directory can be a short name, such as
+    /// `C:\Users\LONGNA~1`.
     fn file_graph_uri(work_dir: &Path, name: &str) -> String {
-        de::file_graph_uri_for_path(&work_dir.join(name))
-            .unwrap_or_else(|_| format!("file://{}", work_dir.join(name).to_string_lossy()))
+        let work_dir = work_dir.canonicalize().expect("the directory exists");
+        de::file_graph_uri_for_path(&work_dir.join(name)).expect("the path has an IRI")
     }
 
     // Helper to read body from response

@@ -93,7 +93,8 @@ fn service(fixtures: &FixtureSet, settings: &ServiceSettings) -> anyhow::Result<
     let mut options = ServiceOptions::default();
     options.cors = true;
     options.query_timeout = settings.query_timeout;
-    let location = build_store(fixtures)?;
+    // Canonical, as the paths the store gives are, so the writer can compare them.
+    let location = build_store(fixtures)?.canonicalize()?;
     let dir = Arc::new(HdtDirectory::new(&location)?);
     let writer = HdtWriter {
         dir: Arc::clone(&dir),
@@ -194,11 +195,11 @@ impl HdtWriter {
             writeln!(nt, "{triple} .").map_err(|e| failed("staging the graph", &e))?;
         }
         nt.flush().map_err(|e| failed("staging the graph", &e))?;
-        let mut hdt =
-            hdt::Hdt::read_nt(nt.path()).map_err(|e| failed("building the graph's HDT", &e))?;
+        let file = self.file(graph);
+        let mut hdt = de::create::nt_file_to_hdt_in_memory(nt.path(), &file)
+            .map_err(|e| failed("building the graph's HDT", &e))?;
         de::hdt_meta::set_graph_iri_metadata_in_hdt(&mut hdt, graph.as_str())
             .map_err(|e| failed("naming the graph's HDT", &e))?;
-        let file = self.file(graph);
         de::create::write_hdt_to_path(&hdt, &file)
             .map_err(|e| failed("writing the graph's HDT", &e))?;
         match old {

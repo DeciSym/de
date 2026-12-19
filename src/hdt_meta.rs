@@ -125,7 +125,8 @@ mod tests {
             &nt_path,
             "<http://example.org/s> <http://example.org/p> <http://example.org/o> .\n",
         )?;
-        hdt::Hdt::read_nt(&nt_path).map_err(|e| anyhow::anyhow!("failed to build test HDT: {e}"))
+        crate::create::nt_file_to_hdt_in_memory(&nt_path, &nt_path)
+            .map_err(|e| anyhow::anyhow!("failed to build test HDT: {e}"))
     }
 
     #[test]
